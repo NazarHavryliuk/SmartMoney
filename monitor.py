@@ -41,6 +41,11 @@ def kyiv(ts_server):
 def now_utc():
     return pd.Timestamp.now(tz='UTC').tz_localize(None)
 
+def in_session(u):
+    """True for candles inside the forex week as MT5 shows it: Monday 00:00 - Friday 24:00 in the engine's clock (Sunday 17:00 - Friday 17:00 New York).
+    Twelve Data also returns quotes of Saturday and Sunday; the history the rules were tested on has none, and they distort the 1h structure and the levels"""
+    return np.asarray(utc_to_server(u).dayofweek < 5)
+
 # ---------------------------------------------------------------- candles
 def td_fetch(symbol, key, end=None, n=5000):
     """5m candles from Twelve Data, oldest first: DataFrame(u = open time UTC, o, h, l, c). end: only candles before this UTC moment"""
@@ -51,7 +56,8 @@ def td_fetch(symbol, key, end=None, n=5000):
     if j.get('status') == 'error' or 'values' not in j: raise RuntimeError(f"Twelve Data {symbol}: {j.get('code')} {str(j.get('message'))[:200]}")
     df = pd.DataFrame(j['values']); df['u'] = pd.to_datetime(df['datetime'])
     for a, b in (('open', 'o'), ('high', 'h'), ('low', 'l'), ('close', 'c')): df[b] = df[a].astype(float)
-    return df[['u', 'o', 'h', 'l', 'c']].sort_values('u').drop_duplicates('u').reset_index(drop=True)
+    df = df[['u', 'o', 'h', 'l', 'c']].sort_values('u').drop_duplicates('u')
+    return df[in_session(df.u.values)].reset_index(drop=True)
 
 def load_store(pair):
     f = os.path.join(STORE, pair + '.csv')
@@ -70,6 +76,7 @@ def update(pair, key, now, days=NEED_DAYS, pause=8.0, log=print):
     """stored candles + the newest ones; when the history is short or has a hole, it is downloaded again page by page (8 requests a minute are allowed)"""
     old = load_store(pair); new = td_fetch(PAIRS[pair], key); start = now - pd.Timedelta(days=days)
     df = pd.concat([old[~old.u.isin(new.u)], new]).sort_values('u').reset_index(drop=True)
+    df = df[in_session(df.u.values)].reset_index(drop=True)                    # candles of a weekend kept by an earlier version are dropped
     if gaps(df, start):
         log(f'{pair}: history is short or has a hole, downloading {days} days'); df = new
         while len(df) and df.u.iloc[0] > start:
