@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Live monitor of the SMARTMONEY rules (edition 9, 15.12.2026) for EURUSD and GBPUSD.
+
+Every 5 minutes inside the trading hours it takes the 5m candles from Twelve Data, runs the same engine the backtest was made with
+(mtf_engine.setups_leg + simulate) on the last 120 days and sends to Telegram:
+  - a morning brief: trends of 1h and 4h, the allowed direction, the 1h levels whose sweep is awaited, red news of the day;
+  - 'a level is swept': an idea is open, with the 5m level whose break gives the entry and the time until which the idea lives;
+  - 'entry': side, price, stop, target, RR, and the price beyond which the entry is no longer worth taking;
+  - how the trade of the engine ended (stop / target / 22:00), and a reminder to close before 22:00 Kyiv.
+
+  python monitor.py --loop 50      work for 50 minutes, one check after every 5m candle (the GitHub workflow does this)
+  python monitor.py --test         one check, plus a test message with the state of both pairs
+  python monitor.py --backtest 300 download 300 days and print the trades the rules give on this price feed
+
+Environment: TWELVE_KEY (Twelve Data API key), TG_TOKEN and TG_CHAT (Telegram bot token and chat id).
+Candles and the list of messages already sent are kept in ./store (the workflow keeps this folder in the Actions cache, not in git)."""
+import os, sys, json, time, argparse
+HERE = os.path.dirname(os.path.abspath(__file__)); os.environ.setdefault('SM_BASE', HERE)
+import numpy as np, pandas as pd
+import mtf_engine as M
+
+PAIRS = {'EURUSD': 'EUR/USD', 'GBPUSD': 'GBP/USD'}
+TRIG = dict(trigger='frac', micro_ttl=18, prom_atr=1.5, f5n=3); CFG5 = dict(M.CFG, devATR=1.5)
+RULES = dict(min_rr=M.MIN_RR, news=True, h4=True, eod=M.EOD)
+NEED_DAYS = 120      # history the engine gets: from 90 days on, a run on the cut history gave the same trades as the run on all of it (lab/warmup_test.py)
+FRESH = 25           # minutes: an event older than this is not announced (a late start must not pour out old signals)
+STORE = os.environ.get('SM_STORE', os.path.join(HERE, 'store'))
+CLS = {'A': ('лоу корекції', 'хай корекції'), 'B': ('зубець корони', 'зубець корони'), 'C': ('рівень імпульсу', 'рівень імпульсу')}
+SPREAD_POINTS = 1    # the API gives no spread; the FundingPips median on both pairs is 1 point
+
+# ---------------------------------------------------------------- time
+def utc_to_server(ts):
+    """UTC (naive) -> the clock the engine works in: New York + 7 h, as in the MT5 history the rules were tested on"""
+    return (pd.DatetimeIndex(pd.to_datetime(ts)).tz_localize('UTC').tz_convert('America/New_York').tz_localize(None) + pd.Timedelta(hours=7))
+
+def kyiv(ts_server):
+    return M.to_kyiv([ts_server])[0]
+
+def now_utc():
+    return pd.Timestamp.now(tz='UTC').tz_localize(None)
+
+# ---------------------------------------------------------------- candles
+def td_fetch(symbol, key, end=None, n=5000):
+    """5m candles from Twelve Data, oldest first: DataFrame(u = open time UTC, o, h, l, c). end: only candles before this UTC moment"""
+    import requests
+    p = dict(symbol=symbol, interval='5min', outputsize=n, timezone='UTC', order='ASC', apikey=key)
+    if end is not None: p['end_date'] = pd.Timestamp(end).strftime('%Y-%m-%d %H:%M:%S')
+    r = requests.get('https://api.twelvedata.com/time_series', params=p, timeout=40); j = r.json()
+    if j.get('status') == 'error' or 'values' not in j: raise RuntimeError(f"Twelve Data {symbol}: {j.get('code')} {str(j.get('message'))[:200]}")
+    df = pd.DataFrame(j['values']); df['u'] = pd.to_datetime(df['datetime'])
+    for a, b in (('open', 'o'), ('high', 'h'), ('low', 'l'), ('close', 'c')): df[b] = df[a].astype(float)
+    return df[['u', 'o', 'h', 'l', 'c']].sort_values('u').drop_duplicates('u').reset_index(drop=True)
+
+def load_store(pair):
+    f = os.path.join(STORE, pair + '.csv')
+    if not os.path.exists(f): return pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
+    df = pd.read_csv(f); df['u'] = pd.to_datetime(df['u']); return df
+
+def save_store(pair, df):
+    os.makedirs(STORE, exist_ok=True); df.to_csv(os.path.join(STORE, pair + '.csv'), index=False)
+
+def gaps(df, start):
+    """True when the candles do not cover [start, now] without a hole longer than a weekend plus a holiday (4 days)"""
+    if len(df) == 0 or df.u.iloc[0] > start + pd.Timedelta(days=4): return True
+    return bool((df.u[df.u >= start].diff() > pd.Timedelta(days=4)).any())
+
+def update(pair, key, now, days=NEED_DAYS, pause=8.0, log=print):
+    """stored candles + the newest ones; when the history is short or has a hole, it is downloaded again page by page (8 requests a minute are allowed)"""
+    old = load_store(pair); new = td_fetch(PAIRS[pair], key); start = now - pd.Timedelta(days=days)
+    df = pd.concat([old[~old.u.isin(new.u)], new]).sort_values('u').reset_index(drop=True)
+    if gaps(df, start):
+        log(f'{pair}: history is short or has a hole, downloading {days} days'); df = new
+        while len(df) and df.u.iloc[0] > start:
+            time.sleep(pause); more = td_fetch(PAIRS[pair], key, end=df.u.iloc[0])
+            more = more[more.u < df.u.iloc[0]]
+            if len(more) == 0: break
+            df = pd.concat([more, df]).reset_index(drop=True)
+    df = df[df.u >= now - pd.Timedelta(days=days + 10)].reset_index(drop=True)
+    save_store(pair, df); return df
+
+def to_engine(df, now):
+    """closed candles only, in the engine's clock and columns"""
+    d = df[df.u + pd.Timedelta(minutes=5) <= now].reset_index(drop=True)
+    return pd.DataFrame(dict(t=utc_to_server(d.u.values), o=d.o.values, h=d.h.values, l=d.l.values, c=d.c.values, spread=SPREAD_POINTS))
+
+# ---------------------------------------------------------------- engine
+def analyze(pair, m5):
+    S, D = M.setups_leg(pair, m5cfg=CFG5, m5=m5, **TRIG)
+    return D, M.simulate(S, D, 'mkt', 'struct', **RULES)
+
+P5 = lambda x: f'{x:.5f}'
+PIP = lambda x: f'{abs(x) / 1e-4:.1f} п'
+HM = lambda ts: kyiv(ts).strftime('%H:%M')
+ARROW = {1: '↑', -1: '↓', 0: '?'}
+
+def in_window_soon(ts_server, minutes=90):
+    """does an entry window (Kyiv) contain any 5m close from ts to ts + minutes"""
+    return any(M.session(kyiv(ts_server + pd.Timedelta(minutes=m))) is not None for m in range(0, minutes + 1, 5))
+
+def news_today(pair, day_kyiv):
+    try: nw = pd.read_csv(M.NEWS_FILE)
+    except FileNotFoundError: return [], None
+    nw = nw[nw.cur.isin(M.NEWS_CUR[pair])]; k = pd.to_datetime(nw.utc, utc=True).dt.tz_convert('Europe/Kiev')
+    last = k.max().date() if len(k) else None
+    return [f"{t.strftime('%H:%M')} {c} {str(x).split('+')[0]}" for t, c, x in zip(k, nw.cur, nw.title) if t.date() == day_kyiv], last
+
+def brief(pair, D):
+    L = D['live']; d = L['d1']; lines = [f"{pair} {P5(L['price'])}"]
+    if d == 0: lines.append('1h: тренд не визначений → без угод')
+    elif L['h4'] != d: lines.append(f"1h {ARROW[d]} · 4h {ARROW[L['h4']]} → без угод: тренди не збігаються")
+    else:
+        side = 'LONG' if d > 0 else 'SHORT'; tg = L['target']
+        lines.append(f"1h {ARROW[d]} · 4h {ARROW[L['h4']]} → шукаємо {side}" + (f", ціль {P5(tg)} ({PIP(tg - L['price'])})" if tg is not None else '') + (' · 1h у боковику' if L['rng'] else ''))
+        if L['levels']:
+            lines.append('Рівні, зняття яких чекаємо (' + ('нижче' if d > 0 else 'вище') + ' ціни):')
+            for q in L['levels'][:5]:
+                lines.append(f"  {P5(q['level'])} · {CLS[q['cls']][0 if d > 0 else 1]}{', структурний' if q['struct'] else ''} · {PIP(q['dist'])} · глибина {q['depth']:.1f}")
+        else: lines.append('Незнятих рівнів у діапазоні немає: чекаємо, поки сформуються')
+        if L['idea']: lines.append(idea_line(pair, L))
+    return '\n'.join(lines)
+
+def idea_line(pair, L):
+    i = L['idea']; d = L['d1']
+    if i['rf'] is None: return f"Ідея відкрита до {HM(i['until'])}: глибокого фрактала 5m для входу ще немає"
+    return f"Чекаю закриття 5m {'вище' if d > 0 else 'нижче'} {P5(i['rf'])} до {HM(i['until'])} → {'LONG' if d > 0 else 'SHORT'}"
+
+def events(pair, D, tr, sent):
+    """-> [(id, text)] of what happened on the last candles and has not been announced yet"""
+    T = D['T']; L = D['live']; now = L['t']; fresh = now - pd.Timedelta(minutes=FRESH); out = []
+    # a level is swept: an idea is open (with the 1h and the 4h trend, no red news, and an entry window within its 90 minutes)
+    for s in D['sweeps']:
+        ts = pd.Timestamp(T[s['k']]) + pd.Timedelta(minutes=5); tdir = -s['side']; eid = f"{pair}:S:{ts:%Y%m%d%H%M}"
+        alive = bool(L['idea'] and L['d1'] == tdir and ts >= L['idea']['t0'])            # its idea is still open: announce it even if the monitor has only just started
+        if not (ts > fresh or alive) or eid in sent or s['h4'] != tdir or s['news'] or not in_window_soon(ts): continue
+        txt = f"{pair} · знято {CLS[s['cls']][0 if tdir > 0 else 1]} {P5(s['level'])} о {HM(ts)} (глибина {s['depth']:.1f})\n"
+        if L['idea'] and L['d1'] == tdir: txt += idea_line(pair, L) + (f"\nЦіль {P5(L['target'])}, стоп буде за {P5(L['idea']['ext'])}" if L['target'] is not None else '')
+        else: txt += 'Ідею вже закрито' if ts < now else ''
+        out.append((eid, txt.strip()))
+    for x in tr:
+        d = x['dir']; eid = f"{pair}:E:{x['te']:%Y%m%d%H%M}"
+        if x['te'] > fresh and eid not in sent:
+            lim = (x['tp'] + 2 * x['sl']) / 3                                     # beyond this price the target is closer than 2 stops
+            out.append((eid, f"{pair} ВХІД {'LONG' if d > 0 else 'SHORT'} {P5(x['pe'])} о {HM(x['te'])}\nСтоп {P5(x['sl'])} ({x['risk_pips']:.1f} п) · Ціль {P5(x['tp'])} · RR {x['rr']:.1f}\n"
+                             f"Брати, поки ціна не {'вище' if d > 0 else 'нижче'} {P5(lim)} (далі RR менше 2)\nЗакрити до 22:00"))
+        xid = f"{pair}:X:{x['te']:%Y%m%d%H%M}"
+        if eid in sent and xid not in sent and x['how'] in ('stop', 'target', 'eod') and x['tx'] > fresh:
+            out.append((xid, f"{pair}: угода від {HM(x['te'])} закрита за правилами: {'стоп' if x['how'] == 'stop' else 'ціль' if x['how'] == 'target' else 'час 22:00'}, результат {x['r']:+.2f}R"))
+        rid = f"{pair}:R:{x['te']:%Y%m%d%H%M}"; kn = kyiv(now)
+        if eid in sent and rid not in sent and x['how'] == 'time' and kn.hour == 21 and kn.minute >= 40 and kyiv(x['te']).date() == kn.date():
+            out.append((rid, f"{pair}: угода від {HM(x['te'])} ще відкрита. О 22:00 закрити"))
+    return out
+
+# ---------------------------------------------------------------- telegram, state
+def tg_send(text):
+    tok, chat = os.environ.get('TG_TOKEN'), os.environ.get('TG_CHAT')
+    if not tok or not chat: print('[no telegram]\n' + text + '\n'); return
+    import requests
+    r = requests.post(f'https://api.telegram.org/bot{tok}/sendMessage', data=dict(chat_id=chat, text=text, disable_web_page_preview=True), timeout=30)
+    if r.status_code != 200: print('telegram error', r.status_code, r.text[:200])
+
+def load_state():
+    f = os.path.join(STORE, 'state.json')
+    return json.load(open(f)) if os.path.exists(f) else dict(sent=[], brief='', err='')
+
+def save_state(st):
+    os.makedirs(STORE, exist_ok=True); st['sent'] = st['sent'][-400:]; json.dump(st, open(os.path.join(STORE, 'state.json'), 'w'))
+
+def check(frames, st, send, want_brief=None):
+    """frames: {pair: engine candles}. Sends what is new, updates st. Returns the engine results per pair"""
+    res = {}; briefs = []
+    for pair, m5 in frames.items():
+        D, tr = analyze(pair, m5); res[pair] = (D, tr); L = D['live']
+        if L is None: continue
+        for eid, txt in events(pair, D, tr, set(st['sent'])): send(txt); st['sent'].append(eid)
+        briefs.append((pair, D))
+    if briefs:
+        kn = kyiv(briefs[0][1]['live']['t']); day = kn.strftime('%Y-%m-%d')
+        due = want_brief if want_brief is not None else (kn.weekday() < 5 and (kn.hour, kn.minute) >= (9, 40) and kn.hour < 13 and st.get('brief') != day)
+        if due:
+            parts = [f"Зведення {kn:%d.%m %H:%M} (Київ)"]
+            for pair, D in briefs:
+                nt, last = news_today(pair, kn.date()); parts.append(brief(pair, D) + ('\nЧервоні новини сьогодні: ' + '; '.join(nt) if nt else '\nЧервоних новин сьогодні немає'))
+                if last is not None and (pd.Timestamp(last) - pd.Timestamp(kn.date())).days < 7: parts.append(f'! Календар новин для {pair} закінчується {last:%d.%m}: онови data/news_high.csv')
+            send('\n\n'.join(parts))
+            if want_brief is None: st['brief'] = day
+    return res
+
+# ---------------------------------------------------------------- run modes
+def trading_hours(now):
+    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (9, 30) <= (k.hour, k.minute) <= (22, 10)
+
+def one_pass(key, st, now, want_brief=None):
+    frames = {}
+    for pair in PAIRS:
+        df = update(pair, key, now); frames[pair] = to_engine(df, now)
+        age = (now - (df.u.iloc[-1] + pd.Timedelta(minutes=5))).total_seconds() / 60 if len(df) else 1e9
+        if age > 20 and st.get('stale') != f'{now:%Y%m%d}':                   # once a day: on a holiday the market is simply closed
+            tg_send(f'{pair}: останні свічки запізнюються на {age:.0f} хв (свято або збій джерела), сигнали можуть бути неповні'); st['stale'] = f'{now:%Y%m%d}'
+    res = check(frames, st, tg_send, want_brief); save_state(st); return res
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('--loop', type=float, default=0); ap.add_argument('--test', action='store_true'); ap.add_argument('--backtest', type=int, default=0)
+    a = ap.parse_args(); key = os.environ.get('TWELVE_KEY')
+    if not key: sys.exit('TWELVE_KEY is not set')
+    if a.backtest:
+        lines = [f'Перевірка на котируваннях Twelve Data, {a.backtest} днів']
+        for pair in PAIRS:
+            df = update(pair, key, now_utc(), days=a.backtest); D, tr = analyze(pair, to_engine(df, now_utc())); s = M.stats(tr)
+            lines.append(f"{pair}: свічок {len(df)}, з {df.u.iloc[0]:%d.%m.%Y}; угод {s['n']}" + (f", плюсових {int(round(s['wr'] * s['n']))}, сума {s['tot']:+.1f}R" if s['n'] else ''))
+            for x in tr: lines.append(f"  {pair};{x['te']:%Y-%m-%d %H:%M};{x['dir']};{x['pe']:.5f};{x['sl']:.5f};{x['tp']:.5f};{x['rr']};{x['r']};{x['how']}")
+        print('\n'.join(lines)); tg_send('\n'.join(lines)[:3900]); return
+    st = load_state()
+    if a.test:
+        one_pass(key, st, now_utc(), want_brief=True); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі.'); return
+    t_end = time.time() + a.loop * 60
+    while True:
+        now = now_utc()
+        if not trading_hours(now): print('outside the trading hours'); break
+        try: one_pass(key, st, now)
+        except Exception as e:
+            print('error:', repr(e))
+            if st.get('err') != f'{now:%Y%m%d%H}': tg_send(f'Монітор: помилка {repr(e)[:300]}'); st['err'] = f'{now:%Y%m%d%H}'; save_state(st)
+        nxt = (int(time.time()) // 300 + 1) * 300 + 20                       # 20 seconds after the next 5m candle closes
+        if nxt > t_end: break
+        time.sleep(max(1, nxt - time.time()))
+
+if __name__ == '__main__': main()
