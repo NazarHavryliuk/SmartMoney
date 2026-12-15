@@ -7,6 +7,8 @@ Every 5 minutes inside the trading hours it takes the 5m candles from Twelve Dat
   - 'a level is swept': an idea is open, with the 5m level whose break gives the entry and the time until which the idea lives;
   - 'entry': side, price, stop, target, RR, and the price beyond which the entry is no longer worth taking;
   - how the trade of the engine ended (stop / target / 22:00), and a reminder to close before 22:00 Kyiv.
+Every message comes with a chart (chart.py): 1h with the structure, the range and the liquidity levels, 5m with the sweep, the entry level and the trade.
+The chat has buttons and commands: the state of both pairs, a chart of one pair, pause / resume, sweep messages on / off. Only the owner's chat is answered.
 
   python monitor.py --loop 50      work for 50 minutes, one check after every 5m candle (the GitHub workflow does this)
   python monitor.py --test         one check, plus a test message with the state of both pairs
@@ -132,7 +134,7 @@ def events(pair, D, tr, sent):
         ts = pd.Timestamp(T[s['k']]) + pd.Timedelta(minutes=5); tdir = -s['side']; eid = f"{pair}:S:{ts:%Y%m%d%H%M}"
         alive = bool(L['idea'] and L['d1'] == tdir and ts >= L['idea']['t0'])            # its idea is still open: announce it even if the monitor has only just started
         if not (ts > fresh or alive) or eid in sent or s['h4'] != tdir or s['news'] or not in_window_soon(ts): continue
-        txt = f"{pair} · знято {CLS[s['cls']][0 if tdir > 0 else 1]} {P5(s['level'])} о {HM(ts)} (глибина {s['depth']:.1f})\n"
+        txt = f"🎯 {pair} · знято {CLS[s['cls']][0 if tdir > 0 else 1]} {P5(s['level'])} о {HM(ts)} (глибина {s['depth']:.1f})\n"
         if L['idea'] and L['d1'] == tdir: txt += idea_line(pair, L) + (f"\nЦіль {P5(L['target'])}, стоп буде за {P5(L['idea']['ext'])}" if L['target'] is not None else '')
         else: txt += 'Ідею вже закрито' if ts < now else ''
         out.append((eid, txt.strip()))
@@ -140,23 +142,62 @@ def events(pair, D, tr, sent):
         d = x['dir']; eid = f"{pair}:E:{x['te']:%Y%m%d%H%M}"
         if x['te'] > fresh and eid not in sent:
             lim = (x['tp'] + 2 * x['sl']) / 3                                     # beyond this price the target is closer than 2 stops
-            out.append((eid, f"{pair} ВХІД {'LONG' if d > 0 else 'SHORT'} {P5(x['pe'])} о {HM(x['te'])}\nСтоп {P5(x['sl'])} ({x['risk_pips']:.1f} п) · Ціль {P5(x['tp'])} · RR {x['rr']:.1f}\n"
+            out.append((eid, f"{'🟢' if d > 0 else '🔴'} {pair} ВХІД {'LONG' if d > 0 else 'SHORT'} {P5(x['pe'])} о {HM(x['te'])}\nСтоп {P5(x['sl'])} ({x['risk_pips']:.1f} п) · Ціль {P5(x['tp'])} · RR {x['rr']:.1f}\n"
                              f"Брати, поки ціна не {'вище' if d > 0 else 'нижче'} {P5(lim)} (далі RR менше 2)\nЗакрити до 22:00"))
         xid = f"{pair}:X:{x['te']:%Y%m%d%H%M}"
         if eid in sent and xid not in sent and x['how'] in ('stop', 'target', 'eod') and x['tx'] > fresh:
-            out.append((xid, f"{pair}: угода від {HM(x['te'])} закрита за правилами: {'стоп' if x['how'] == 'stop' else 'ціль' if x['how'] == 'target' else 'час 22:00'}, результат {x['r']:+.2f}R"))
+            out.append((xid, f"{'🛑' if x['how'] == 'stop' else '🏁' if x['how'] == 'target' else '⏰'} {pair}: угода від {HM(x['te'])} закрита за правилами: {'стоп' if x['how'] == 'stop' else 'ціль' if x['how'] == 'target' else 'час 22:00'}, результат {x['r']:+.2f}R"))
         rid = f"{pair}:R:{x['te']:%Y%m%d%H%M}"; kn = kyiv(now)
         if eid in sent and rid not in sent and x['how'] == 'time' and kn.hour == 21 and kn.minute >= 40 and kyiv(x['te']).date() == kn.date():
-            out.append((rid, f"{pair}: угода від {HM(x['te'])} ще відкрита. О 22:00 закрити"))
+            out.append((rid, f"⏰ {pair}: угода від {HM(x['te'])} ще відкрита. О 22:00 закрити"))
     return out
 
+def brief_text(pair, D):
+    kn = kyiv(D['live']['t']); nt, last = news_today(pair, kn.date())
+    txt = f"📊 Зведення {kn:%d.%m %H:%M} (Київ)\n" + brief(pair, D) + ('\nЧервоні новини сьогодні: ' + '; '.join(nt) if nt else '\nЧервоних новин сьогодні немає')
+    if last is not None and (pd.Timestamp(last) - pd.Timestamp(kn.date())).days < 7: txt += f'\n! Календар новин для {pair} закінчується {last:%d.%m}: онови data/news_high.csv'
+    return txt
+
 # ---------------------------------------------------------------- telegram, state
-def tg_send(text):
-    tok, chat = os.environ.get('TG_TOKEN'), os.environ.get('TG_CHAT')
-    if not tok or not chat: print('[no telegram]\n' + text + '\n'); return
+KEYS = [['📊 Стан', '📈 EURUSD', '📈 GBPUSD'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл'], ['❓ Довідка']]
+COMMANDS = [('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
+            ('resume', 'Увімкнути повідомлення'), ('sweeps', 'Повідомлення «знято рівень»: увімкнути або вимкнути'), ('help', 'Що вміє бот')]
+HELP = ('Я стежу за EURUSD і GBPUSD у будні з 09:30 до 22:10 за Києвом і сам пишу, коли щось відбувається: зведення зранку, знято рівень, вхід, чим закінчилась угода.\n\n'
+        '📊 Стан — графіки і стан обох пар зараз\n📈 EURUSD / GBPUSD — одна пара\n🔕 Пауза / 🔔 Увімкнути — мовчати або писати\n🎯 Зняття вкл/викл — чи писати про кожне зняття рівня (вхід приходить завжди)\n\n'
+        'На графіку: фіолетове — структура 1h і межі діапазону, помаранчеве — рівні ліквідності, зелений пунктир — ціль, синій пунктир — рівень, закриття 5m за яким дає вхід.\n'
+        'Поза робочими годинами я не відповідаю: команда виконається, коли почнеться наступний робочий день.')
+
+def tg_call(method, data=None, files=None, timeout=40):
+    tok = os.environ.get('TG_TOKEN')
+    if not tok: return None
     import requests
-    r = requests.post(f'https://api.telegram.org/bot{tok}/sendMessage', data=dict(chat_id=chat, text=text, disable_web_page_preview=True), timeout=30)
-    if r.status_code != 200: print('telegram error', r.status_code, r.text[:200])
+    try:
+        r = requests.post(f'https://api.telegram.org/bot{tok}/{method}', data=data, files=files, timeout=timeout); j = r.json()
+        if not j.get('ok'): print('telegram', method, 'error:', str(j)[:200])
+        return j
+    except Exception as e:
+        print('telegram', method, 'failed:', repr(e)[:200]); return None
+
+def tg_send(text, png=None):
+    """a message to the owner's chat, with the chart when there is one; the buttons stay under the input field"""
+    chat = os.environ.get('TG_CHAT')
+    if not os.environ.get('TG_TOKEN') or not chat: print('[no telegram' + (', with a chart' if png else '') + ']\n' + text + '\n'); return
+    kb = json.dumps(dict(keyboard=KEYS, resize_keyboard=True, is_persistent=True))
+    if png is not None:
+        j = tg_call('sendPhoto', data=dict(chat_id=chat, caption=text[:1024], reply_markup=kb), files=dict(photo=('chart.png', png, 'image/png')), timeout=60)
+        if j and j.get('ok'):
+            if len(text) > 1024: tg_call('sendMessage', data=dict(chat_id=chat, text=text[1024:], disable_web_page_preview=True))
+            return
+    tg_call('sendMessage', data=dict(chat_id=chat, text=text, disable_web_page_preview=True, reply_markup=kb))
+
+def send_with_chart(text, pair=None, D=None, tr=None, m5=None):
+    png = None
+    if pair is not None and m5 is not None:
+        try:
+            import chart as CH
+            png = CH.render(pair, m5, D, tr)
+        except Exception as e: print('chart failed:', repr(e)[:300])
+    tg_send(text, png)
 
 def load_state():
     f = os.path.join(STORE, 'state.json')
@@ -166,24 +207,56 @@ def save_state(st):
     os.makedirs(STORE, exist_ok=True); st['sent'] = st['sent'][-400:]; json.dump(st, open(os.path.join(STORE, 'state.json'), 'w'))
 
 def check(frames, st, send, want_brief=None):
-    """frames: {pair: engine candles}. Sends what is new, updates st. Returns the engine results per pair"""
-    res = {}; briefs = []
+    """frames: {pair: engine candles}. Sends what is new (send(text, pair, D, tr, m5)), updates st. Returns the engine results per pair.
+    st['paused']: nothing is sent, events are still marked as announced; st['sweeps'] = False: 'a level is swept' is not sent"""
+    res = {}; quiet = bool(st.get('paused'))
     for pair, m5 in frames.items():
         D, tr = analyze(pair, m5); res[pair] = (D, tr); L = D['live']
         if L is None: continue
-        for eid, txt in events(pair, D, tr, set(st['sent'])): send(txt); st['sent'].append(eid)
-        briefs.append((pair, D))
-    if briefs:
-        kn = kyiv(briefs[0][1]['live']['t']); day = kn.strftime('%Y-%m-%d')
+        for eid, txt in events(pair, D, tr, set(st['sent'])):
+            if not quiet and not (':S:' in eid and st.get('sweeps', True) is False): send(txt, pair, D, tr, m5)
+            st['sent'].append(eid)
+    live = [(p, res[p]) for p in res if res[p][0]['live'] is not None]
+    if live:
+        kn = kyiv(live[0][1][0]['live']['t']); day = kn.strftime('%Y-%m-%d')
         due = want_brief if want_brief is not None else (kn.weekday() < 5 and (kn.hour, kn.minute) >= (9, 40) and kn.hour < 13 and st.get('brief') != day)
         if due:
-            parts = [f"Зведення {kn:%d.%m %H:%M} (Київ)"]
-            for pair, D in briefs:
-                nt, last = news_today(pair, kn.date()); parts.append(brief(pair, D) + ('\nЧервоні новини сьогодні: ' + '; '.join(nt) if nt else '\nЧервоних новин сьогодні немає'))
-                if last is not None and (pd.Timestamp(last) - pd.Timestamp(kn.date())).days < 7: parts.append(f'! Календар новин для {pair} закінчується {last:%d.%m}: онови data/news_high.csv')
-            send('\n\n'.join(parts))
+            if not quiet or want_brief:
+                for pair, (D, tr) in live: send(brief_text(pair, D), pair, D, tr, frames[pair])
             if want_brief is None: st['brief'] = day
     return res
+
+def command(text, st, cache, send=send_with_chart):
+    """one message from the owner: a button or a /command. cache = dict(frames, res) of the last check"""
+    t = text.strip().lower(); res = (cache or {}).get('res') or {}; frames = (cache or {}).get('frames') or {}
+    def state_of(pairs):
+        if not res: send('Даних ще немає: перша перевірка ринку буде за кілька хвилин.'); return
+        for p in pairs:
+            if p not in res or res[p][0]['live'] is None: send(f'{p}: даних ще немає, спробуй за кілька хвилин.'); continue
+            D, tr = res[p]; send(brief_text(p, D), p, D, tr, frames[p])
+    if 'eurusd' in t: state_of(['EURUSD'])
+    elif 'gbpusd' in t: state_of(['GBPUSD'])
+    elif 'стан' in t or t.startswith('/status') or t.startswith('/start'): state_of(list(res))
+    elif 'пауза' in t or t.startswith('/pause'): st['paused'] = True; send('🔕 Мовчу. Стежити не перестаю; «Увімкнути» поверне повідомлення.')
+    elif 'увімкнути' in t or t.startswith('/resume'): st['paused'] = False; send('🔔 Повідомлення увімкнено.')
+    elif 'зняття' in t or t.startswith('/sweeps'):
+        st['sweeps'] = not st.get('sweeps', True); send('🎯 Повідомлення «знято рівень»: ' + ('увімкнено.' if st['sweeps'] else 'вимкнено. Вхід приходитиме як і раніше.'))
+    else: send(HELP)
+
+def poll_commands(st, cache, wait=0):
+    """answers what the owner wrote since the last look; waits up to `wait` seconds for a new message (long polling)"""
+    chat = os.environ.get('TG_CHAT')
+    if not os.environ.get('TG_TOKEN') or not chat: time.sleep(wait); return 0
+    j = tg_call('getUpdates', data=dict(offset=st.get('upd', 0), timeout=int(max(0, wait)), allowed_updates=json.dumps(['message'])), timeout=int(wait) + 20)
+    if not j or not j.get('ok'): time.sleep(min(5, max(0, wait))); return 0
+    n = 0
+    for u in j['result']:
+        st['upd'] = u['update_id'] + 1; m = u.get('message') or {}
+        if str((m.get('chat') or {}).get('id')) != str(chat) or not m.get('text'): continue          # only the owner's chat is answered
+        try: command(m['text'], st, cache); n += 1
+        except Exception as e: print('command failed:', repr(e)[:300])
+    if j['result']: save_state(st)
+    return n
 
 # ---------------------------------------------------------------- run modes
 def trading_hours(now):
@@ -196,7 +269,7 @@ def one_pass(key, st, now, want_brief=None):
         age = (now - (df.u.iloc[-1] + pd.Timedelta(minutes=5))).total_seconds() / 60 if len(df) else 1e9
         if age > 20 and st.get('stale') != f'{now:%Y%m%d}':                   # once a day: on a holiday the market is simply closed
             tg_send(f'{pair}: останні свічки запізнюються на {age:.0f} хв (свято або збій джерела), сигнали можуть бути неповні'); st['stale'] = f'{now:%Y%m%d}'
-    res = check(frames, st, tg_send, want_brief); save_state(st); return res
+    res = check(frames, st, send_with_chart, want_brief); save_state(st); return dict(frames=frames, res=res)
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--loop', type=float, default=0); ap.add_argument('--test', action='store_true'); ap.add_argument('--backtest', type=int, default=0)
@@ -210,18 +283,20 @@ def main():
             for x in tr: lines.append(f"  {pair};{x['te']:%Y-%m-%d %H:%M};{x['dir']};{x['pe']:.5f};{x['sl']:.5f};{x['tp']:.5f};{x['rr']};{x['r']};{x['how']}")
         print('\n'.join(lines)); tg_send('\n'.join(lines)[:3900]); return
     st = load_state()
+    tg_call('setMyCommands', data=dict(commands=json.dumps([dict(command=c, description=d) for c, d in COMMANDS])))
     if a.test:
-        one_pass(key, st, now_utc(), want_brief=True); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі.'); return
-    t_end = time.time() + a.loop * 60
+        cache = one_pass(key, st, now_utc(), want_brief=True); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі. Кнопки внизу чату; «Довідка» пояснює, що є що.')
+        poll_commands(st, cache); return
+    t_end = time.time() + a.loop * 60; cache = None
     while True:
         now = now_utc()
         if not trading_hours(now): print('outside the trading hours'); break
-        try: one_pass(key, st, now)
+        try: cache = one_pass(key, st, now)
         except Exception as e:
             print('error:', repr(e))
             if st.get('err') != f'{now:%Y%m%d%H}': tg_send(f'Монітор: помилка {repr(e)[:300]}'); st['err'] = f'{now:%Y%m%d%H}'; save_state(st)
         nxt = (int(time.time()) // 300 + 1) * 300 + 20                       # 20 seconds after the next 5m candle closes
         if nxt > t_end: break
-        time.sleep(max(1, nxt - time.time()))
+        while time.time() < nxt - 1: poll_commands(st, cache, wait=min(25, nxt - time.time()))        # between two checks the bot answers the buttons
 
 if __name__ == '__main__': main()
