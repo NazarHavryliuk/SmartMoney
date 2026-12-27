@@ -10,7 +10,7 @@ Every 5 minutes inside the trading hours it takes the 5m candles from Twelve Dat
 Every message comes with a chart (chart.py): 1h with the structure, the range and the liquidity levels, 5m with the sweep, the entry level and the trade.
 The chat has buttons and commands: the state of both pairs, a chart of one pair, pause / resume, sweep messages on / off. Only the owner's chat is answered.
 
-  python monitor.py --loop 50      work for 50 minutes, one check after every 5m candle (the GitHub workflow does this)
+  python monitor.py --loop 330     work for 330 minutes, a check every minute (the GitHub workflow does this and starts the next job itself)
   python monitor.py --test         one check, plus a test message with the state of both pairs
   python monitor.py --backtest 300 download 300 days and print the trades the rules give on this price feed
 
@@ -170,11 +170,11 @@ def brief_text(pair, D):
 KEYS = [['🥇 Золото і GER40', '📈 EURUSD', '📈 GBPUSD'], ['⚙️ Стратегії', '🏓 Пінг', '❓ Довідка'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл']]
 COMMANDS = [('strategies', 'Увімкнути або вимкнути стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Стан золота і GER40'), ('risk', 'Рахунок і % ризику: /risk 100000 0.25'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
             ('resume', 'Увімкнути повідомлення'), ('sweeps', 'Повідомлення «знято рівень»: увімкнути або вимкнути'), ('help', 'Що вміє бот')]
-HELP = ('Я тільки попереджаю, угод сам не відкриваю. Працюю в будні з 02:00 до 22:10 за Києвом.\n\n'
+HELP = ('Я тільки попереджаю, угод сам не відкриваю. Стежу в будні з 02:00 до 22:10 за Києвом.\n\n'
         '⏳ Готуйся: ціна біля місця, де може бути вхід. Рівні ще приблизні.\n🟢🔴 Вхід: точна ціна, стоп, ціль і межа, далі якої вже пізно.\n✖️ Відбій: зона більше не працює.\n🏁🛑 Чим закінчилось.\n\n'
         'Кожен «Вхід» я вважаю взятим, бо одночасно можна не більше 2 угод. Не взяв: натисни «Не брав цю угоду» під ним.\n\n'
         '⚙️ Стратегії: вимикачі\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Золото і GER40: рівні зараз\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100000 0.25: рахунок і % ризику, щоб я рахував об\'єм\n\n'
-        'Поза робочими годинами я не відповідаю: команда виконається на початку наступного робочого дня.')
+        'Вночі і на вихідних сигналів немає, але на кнопки я відповідаю завжди.')
 
 def tg_call(method, data=None, files=None, timeout=40):
     tok = os.environ.get('TG_TOKEN')
@@ -289,7 +289,18 @@ def trading_hours(now):
     k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (9, 30) <= (k.hour, k.minute) <= (22, 10)      # EURUSD, GBPUSD
 
 def work_hours(now):
-    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (1, 30) <= (k.hour, k.minute) <= (22, 10)      # the whole bot
+    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (1, 30) <= (k.hour, k.minute) <= (22, 10)      # the market checks
+
+def hello(gg, st):
+    """after an upload or a restart by hand: says that the bot works and what it sees"""
+    err = []
+    try:
+        if not gg.x: err = gg.scan(st)[2]
+        if gg.x.get('GER') is None and G.sw(st)['ger']:
+            x = gg.ctx('GER', gg.candles('GER', 300)); gg.info['ger'] = G.S.ger(x, x.t[-1] - np.timedelta64(20, 'h'))[1]
+    except Exception as e: err.append(repr(e)[:200])
+    tg_send('✅ Бот запущено, працюю постійно.\n\n' + G.status(gg, st)); tg_send(G.ping(gg, st))
+    if err: tg_send('Є проблеми:\n' + '\n'.join(err))
 
 def one_pass(key, st, now, want_brief=None):
     frames = {}
@@ -301,6 +312,9 @@ def one_pass(key, st, now, want_brief=None):
     res = check(frames, st, send_with_chart, want_brief); save_state(st); return dict(frames=frames, res=res)
 
 def main():
+    import signal
+    def stop(*_): raise KeyboardInterrupt                                    # GitHub stops the job: save the candles first
+    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
     ap = argparse.ArgumentParser(); ap.add_argument('--loop', type=float, default=0); ap.add_argument('--test', action='store_true'); ap.add_argument('--backtest', type=int, default=0)
     a = ap.parse_args(); key = os.environ.get('TWELVE_KEY')
     if not key: sys.exit('TWELVE_KEY is not set')
@@ -324,21 +338,25 @@ def main():
     def report(e, now):                                                      # an error is told once an hour
         print('error:', e)
         if st.get('err') != f'{now:%Y%m%d%H}': tg_send('Монітор: помилка ' + str(e)[:300]); st['err'] = f'{now:%Y%m%d%H}'
-    while True:
-        now = now_utc()
-        if not work_hours(now): print('outside the working hours'); break
-        try:                                                                 # gold and GER40: every minute
-            for e in gg.check(st, tg_send): report(e, now)
-        except Exception as e: report(repr(e), now)
-        save_state(st)
-        if trading_hours(now) and any(G.sw(st)[p] for p in PAIRS) and int(time.time() - 15) // 300 != fx:       # EURUSD, GBPUSD: after every 5m candle
-            fx = int(time.time() - 15) // 300
-            try: cache.update(one_pass(key, st, now_utc()))
-            except Exception as e: report(repr(e), now)
+    try:
+        if os.environ.get('HELLO') == 'true': hello(gg, st)
+        elif not work_hours(now_utc()):                                      # at night: load the levels for the buttons, no messages
+            for e in gg.scan(st)[2]: print('error:', e)
+        while True:
+            now = now_utc()
+            if work_hours(now):
+                try:                                                         # gold and GER40: every minute
+                    for e in gg.check(st, tg_send): report(e, now)
+                except Exception as e: report(repr(e), now)
             save_state(st)
-        nxt = (int(time.time()) // 60 + 1) * 60 + 8                          # 8 seconds after the minute closes
-        if nxt > t_end: break
-        while time.time() < nxt - 1: poll_commands(st, cache, wait=min(25, nxt - time.time()))        # between two checks the bot answers the buttons
-    gg.save(); save_state(st)
+            if trading_hours(now) and any(G.sw(st)[p] for p in PAIRS) and int(time.time() - 15) // 300 != fx:       # EURUSD, GBPUSD: after every 5m candle
+                fx = int(time.time() - 15) // 300
+                try: cache.update(one_pass(key, st, now_utc()))
+                except Exception as e: report(repr(e), now)
+                save_state(st)
+            nxt = (int(time.time()) // 60 + 1) * 60 + 8                      # 8 seconds after the minute closes
+            if nxt > t_end: break
+            while time.time() < nxt - 1: poll_commands(st, cache, wait=min(25, nxt - time.time()))        # between two checks the bot answers the buttons
+    finally: gg.save(); save_state(st)
 
 if __name__ == '__main__': main()

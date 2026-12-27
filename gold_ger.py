@@ -252,6 +252,8 @@ def toggle(st, k):
 def ping(s, st, asked=None, rtt=None):
     m = st.get('m', {}); T = [t for t in m.get('ticks', []) if t > time.time() - 3600]; g = np.diff(T); t = ['🏓 Пінг']; bad = []
     if asked is not None: t.append(f"Твоє повідомлення дійшло за {max(0, asked):.0f} с" + (f", Telegram відповідає за {rtt:.0f} мс" if rtt else ''))
+    hm = pd.Timestamp.now(tz='Europe/Kiev'); rest = hm.weekday() > 4 or not (1, 30) <= (hm.hour, hm.minute) <= (22, 10)
+    if rest: t.append('Зараз я не стежу за ринком (будні 02:00–22:10), але на зв\'язку')
     t.append(f"Опитування: щохвилини. За годину {len(T)} перевірок" + (f", найдовша пауза {g.max() / 60:.1f} хв" if len(g) else ''))
     if len(g) and g.max() > 240: bad.append('була довга пауза')
     if m.get('ticks'): a = time.time() - m['ticks'][-1]; t.append(f"Остання перевірка {a:.0f} с тому, тривала {m['dur'][-1]} с (в середньому {np.mean(m['dur']):.1f})")
@@ -262,7 +264,7 @@ def ping(s, st, asked=None, rtt=None):
         except Exception as e: t.append(f"{nm}: джерело не відповідає ({repr(e)[:60]})"); bad.append(nm + ' без даних')
     for k, q in s.f.log.items(): t.append(f"{k}: відповідь {np.median(q['ms']):.0f} мс, збоїв {q['bad']} з {q['ok'] + q['bad']}" + (f" ({q['err']})" if q['bad'] else ''))
     day = f"{pd.Timestamp.now(tz='Europe/Kiev'):%d.%m}"; er = [e for e in m.get('err', []) if e.startswith(day)]; t.append(f"Помилок сьогодні: {len(er)}" + (f". Остання: {er[-1]}" if er else ''))
-    t.append(f"Ця робота GitHub триває {(time.time() - s.boot) / 60:.0f} хв із 50, далі її змінить наступна"); on = sw(st); t.append('Увімкнено: ' + (', '.join(NAME[k] for k in SYS + ('EURUSD', 'GBPUSD') if on[k]) or 'нічого') + (' (пауза)' if st.get('paused') else ''))
+    t.append(f"Ця робота GitHub триває {(time.time() - s.boot) / 60:.0f} хв із 330, далі сама запустить наступну"); on = sw(st); t.append('Увімкнено: ' + (', '.join(NAME[k] for k in SYS + ('EURUSD', 'GBPUSD') if on[k]) or 'нічого') + (' (пауза)' if st.get('paused') else ''))
     t.append('Висновок: ' + ('увага, ' + ', '.join(bad) if bad else 'усе працює')); return '\n'.join(t)
 
 def replay(s, days=35):
