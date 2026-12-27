@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live monitor of the SMARTMONEY rules (edition 9, 15.12.2026) for EURUSD and GBPUSD.
+"""Live monitor: EURUSD and GBPUSD (edition 9, below) plus gold and GER40 (gold_ger.py, rules in strat.py).
 
 Every 5 minutes inside the trading hours it takes the 5m candles from Twelve Data, runs the same engine the backtest was made with
 (mtf_engine.setups_leg + simulate) on the last 120 days and sends to Telegram:
@@ -20,6 +20,7 @@ import os, sys, json, time, argparse
 HERE = os.path.dirname(os.path.abspath(__file__)); os.environ.setdefault('SM_BASE', HERE)
 import numpy as np, pandas as pd
 import mtf_engine as M
+import gold_ger as G
 
 PAIRS = {'EURUSD': 'EUR/USD', 'GBPUSD': 'GBP/USD'}
 TRIG = dict(trigger='frac', micro_ttl=18, prom_atr=1.5, f5n=3); CFG5 = dict(M.CFG, devATR=1.5)
@@ -166,13 +167,14 @@ def brief_text(pair, D):
     return txt
 
 # ---------------------------------------------------------------- telegram, state
-KEYS = [['📊 Стан', '📈 EURUSD', '📈 GBPUSD'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл'], ['❓ Довідка']]
-COMMANDS = [('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
+KEYS = [['🥇 Золото і GER40', '📈 EURUSD', '📈 GBPUSD'], ['⚙️ Стратегії', '🏓 Пінг', '❓ Довідка'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл']]
+COMMANDS = [('strategies', 'Увімкнути або вимкнути стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Стан золота і GER40'), ('risk', 'Рахунок і % ризику: /risk 100000 0.25'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
             ('resume', 'Увімкнути повідомлення'), ('sweeps', 'Повідомлення «знято рівень»: увімкнути або вимкнути'), ('help', 'Що вміє бот')]
-HELP = ('Я стежу за EURUSD і GBPUSD у будні з 09:30 до 22:10 за Києвом і сам пишу, коли щось відбувається: зведення зранку, знято рівень, вхід, чим закінчилась угода.\n\n'
-        '📊 Стан — графіки і стан обох пар зараз\n📈 EURUSD / GBPUSD — одна пара\n🔕 Пауза / 🔔 Увімкнути — мовчати або писати\n🎯 Зняття вкл/викл — чи писати про кожне зняття рівня (вхід приходить завжди)\n\n'
-        'На графіку: фіолетове — структура 1h і межі діапазону, помаранчеве — рівні ліквідності, зелений пунктир — ціль, синій пунктир — рівень, закриття 5m за яким дає вхід.\n'
-        'Поза робочими годинами я не відповідаю: команда виконається, коли почнеться наступний робочий день.')
+HELP = ('Я тільки попереджаю, угод сам не відкриваю. Працюю в будні з 02:00 до 22:10 за Києвом.\n\n'
+        '⏳ Готуйся: ціна біля місця, де може бути вхід. Рівні ще приблизні.\n🟢🔴 Вхід: точна ціна, стоп, ціль і межа, далі якої вже пізно.\n✖️ Відбій: зона більше не працює.\n🏁🛑 Чим закінчилось.\n\n'
+        'Кожен «Вхід» я вважаю взятим, бо одночасно можна не більше 2 угод. Не взяв: натисни «Не брав цю угоду» під ним.\n\n'
+        '⚙️ Стратегії: вимикачі\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Золото і GER40: рівні зараз\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100000 0.25: рахунок і % ризику, щоб я рахував об\'єм\n\n'
+        'Поза робочими годинами я не відповідаю: команда виконається на початку наступного робочого дня.')
 
 def tg_call(method, data=None, files=None, timeout=40):
     tok = os.environ.get('TG_TOKEN')
@@ -185,17 +187,17 @@ def tg_call(method, data=None, files=None, timeout=40):
     except Exception as e:
         print('telegram', method, 'failed:', repr(e)[:200]); return None
 
-def tg_send(text, png=None):
+def tg_send(text, png=None, markup=None, quiet=False):
     """a message to the owner's chat, with the chart when there is one; the buttons stay under the input field"""
     chat = os.environ.get('TG_CHAT')
     if not os.environ.get('TG_TOKEN') or not chat: print('[no telegram' + (', with a chart' if png else '') + ']\n' + text + '\n'); return
-    kb = json.dumps(dict(keyboard=KEYS, resize_keyboard=True, is_persistent=True))
+    kb = json.dumps(markup or dict(keyboard=KEYS, resize_keyboard=True, is_persistent=True)); mute = dict(disable_notification=True) if quiet else {}
     if png is not None:
-        j = tg_call('sendPhoto', data=dict(chat_id=chat, caption=text[:1024], reply_markup=kb), files=dict(photo=('chart.png', png, 'image/png')), timeout=60)
+        j = tg_call('sendPhoto', data=dict(chat_id=chat, caption=text[:1024], reply_markup=kb, **mute), files=dict(photo=('chart.png', png, 'image/png')), timeout=60)
         if j and j.get('ok'):
             if len(text) > 1024: tg_call('sendMessage', data=dict(chat_id=chat, text=text[1024:], disable_web_page_preview=True))
             return
-    tg_call('sendMessage', data=dict(chat_id=chat, text=text, disable_web_page_preview=True, reply_markup=kb))
+    tg_call('sendMessage', data=dict(chat_id=chat, text=text, disable_web_page_preview=True, reply_markup=kb, **mute))
 
 def send_with_chart(text, pair=None, D=None, tr=None, m5=None):
     png = None
@@ -211,7 +213,7 @@ def load_state():
     return json.load(open(f)) if os.path.exists(f) else dict(sent=[], brief='', err='')
 
 def save_state(st):
-    os.makedirs(STORE, exist_ok=True); st['sent'] = st['sent'][-400:]; json.dump(st, open(os.path.join(STORE, 'state.json'), 'w'))
+    os.makedirs(STORE, exist_ok=True); st['sent'] = st['sent'][-600:]; json.dump(st, open(os.path.join(STORE, 'state.json'), 'w'), default=float)
 
 def check(frames, st, send, want_brief=None):
     """frames: {pair: engine candles}. Sends what is new (send(text, pair, D, tr, m5)), updates st. Returns the engine results per pair.
@@ -233,7 +235,7 @@ def check(frames, st, send, want_brief=None):
             if want_brief is None: st['brief'] = day
     return res
 
-def command(text, st, cache, send=send_with_chart):
+def command(text, st, cache, send=send_with_chart, asked=None):
     """one message from the owner: a button or a /command. cache = dict(frames, res) of the last check"""
     t = text.strip().lower(); res = (cache or {}).get('res') or {}; frames = (cache or {}).get('frames') or {}
     def state_of(pairs):
@@ -241,7 +243,16 @@ def command(text, st, cache, send=send_with_chart):
         for p in pairs:
             if p not in res or res[p][0]['live'] is None: send(f'{p}: даних ще немає, спробуй за кілька хвилин.'); continue
             D, tr = res[p]; send(brief_text(p, D), p, D, tr, frames[p])
-    if 'eurusd' in t: state_of(['EURUSD'])
+    gg = (cache or {}).get('gg')
+    if 'пінг' in t or t.startswith('/ping'):
+        a = time.time(); ok = tg_call('getMe'); send(G.ping(gg, st, asked, (time.time() - a) * 1000 if ok else None) if gg else 'Ще запускаюсь, спробуй за хвилину.')
+    elif 'стратегії' in t or t.startswith('/strategies'): p = G.panel(st); tg_send(p['text'], None, p['markup'])
+    elif 'золото' in t or t.startswith('/gold'): send(G.status(gg, st) if gg and gg.x else 'Даних ще немає: перша перевірка ринку буде за хвилину.')
+    elif t.startswith('/risk'):
+        try:
+            q = [float(z.replace(',', '.')) for z in t.split()[1:3]]; assert q[0] > 0 and 0 < q[1] <= 5; st['risk'] = q; send(f'Записав: рахунок {q[0]:.0f}$, ризик {q[1]:g}% = {q[0] * q[1] / 100:.0f}$ на угоду.')
+        except Exception: send('Напиши так: /risk 100000 0.25')
+    elif 'eurusd' in t: state_of(['EURUSD'])
     elif 'gbpusd' in t: state_of(['GBPUSD'])
     elif 'стан' in t or t.startswith('/status') or t.startswith('/start'): state_of(list(res))
     elif 'пауза' in t or t.startswith('/pause'): st['paused'] = True; send('🔕 Мовчу. Стежити не перестаю; «Увімкнути» поверне повідомлення.')
@@ -254,24 +265,35 @@ def poll_commands(st, cache, wait=0):
     """answers what the owner wrote since the last look; waits up to `wait` seconds for a new message (long polling)"""
     chat = os.environ.get('TG_CHAT')
     if not os.environ.get('TG_TOKEN') or not chat: time.sleep(wait); return 0
-    j = tg_call('getUpdates', data=dict(offset=st.get('upd', 0), timeout=int(max(0, wait)), allowed_updates=json.dumps(['message'])), timeout=int(wait) + 20)
+    j = tg_call('getUpdates', data=dict(offset=st.get('upd', 0), timeout=int(max(0, wait)), allowed_updates=json.dumps(['message', 'callback_query'])), timeout=int(wait) + 20)
     if not j or not j.get('ok'): time.sleep(min(5, max(0, wait))); return 0
     n = 0
     for u in j['result']:
-        st['upd'] = u['update_id'] + 1; m = u.get('message') or {}
+        st['upd'] = u['update_id'] + 1; m = u.get('message') or {}; cb = u.get('callback_query')
+        if cb:                                                               # a button under a message: a switch or 'Не брав цю угоду'
+            q = cb.get('message') or {}; note = ''
+            if str((q.get('chat') or {}).get('id')) == str(chat):
+                k, _, v = str(cb.get('data')).partition(':'); at = dict(chat_id=chat, message_id=q.get('message_id'))
+                if k == 'sw' and v in G.DEFAULT: G.toggle(st, v); note = G.NAME[v] + (': увімкнено' if G.sw(st)[v] else ': вимкнено'); tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(G.panel(st)['markup'])))
+                elif k == 'no': had = len(st.get('open', [])); st['open'] = [o for o in st.get('open', []) if o['id'] != v]; note = 'Прибрав з обліку' if len(st['open']) < had else 'Її вже немає в обліку'; tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(dict(inline_keyboard=[]))))
+                n += 1
+            tg_call('answerCallbackQuery', data=dict(callback_query_id=cb.get('id'), text=note)); continue
         if str((m.get('chat') or {}).get('id')) != str(chat) or not m.get('text'): continue          # only the owner's chat is answered
-        try: command(m['text'], st, cache); n += 1
+        try: command(m['text'], st, cache, asked=time.time() - m.get('date', time.time())); n += 1
         except Exception as e: print('command failed:', repr(e)[:300])
     if j['result']: save_state(st)
     return n
 
 # ---------------------------------------------------------------- run modes
 def trading_hours(now):
-    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (9, 30) <= (k.hour, k.minute) <= (22, 10)
+    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (9, 30) <= (k.hour, k.minute) <= (22, 10)      # EURUSD, GBPUSD
+
+def work_hours(now):
+    k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); return k.weekday() < 5 and (1, 30) <= (k.hour, k.minute) <= (22, 10)      # the whole bot
 
 def one_pass(key, st, now, want_brief=None):
     frames = {}
-    for pair in PAIRS:
+    for pair in [p for p in PAIRS if G.sw(st)[p]]:
         df = update(pair, key, now); frames[pair] = to_engine(df, now)
         age = (now - (df.u.iloc[-1] + pd.Timedelta(minutes=5))).total_seconds() / 60 if len(df) else 1e9
         if age > 20 and st.get('stale') != f'{now:%Y%m%d}':                   # once a day: on a holiday the market is simply closed
@@ -289,21 +311,34 @@ def main():
             lines.append(f"{pair}: свічок {len(df)}, з {df.u.iloc[0]:%d.%m.%Y}; угод {s['n']}" + (f", плюсових {int(round(s['wr'] * s['n']))}, сума {s['tot']:+.1f}R" if s['n'] else ''))
             for x in tr: lines.append(f"  {pair};{x['te']:%Y-%m-%d %H:%M};{x['dir']};{x['pe']:.5f};{x['sl']:.5f};{x['tp']:.5f};{x['rr']};{x['r']};{x['how']}")
         print('\n'.join(lines)); tg_send('\n'.join(lines)[:3900]); return
-    st = load_state()
+    st = load_state(); gg = G.GG(STORE); cache = dict(gg=gg)
     tg_call('setMyCommands', data=dict(commands=json.dumps([dict(command=c, description=d) for c, d in COMMANDS])))
     if a.test:
-        cache = one_pass(key, st, now_utc(), want_brief=True); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі. Кнопки внизу чату; «Довідка» пояснює, що є що.')
+        err = gg.check(st, tg_send); gg.save()
+        try: tg_send(G.status(gg, st)); tg_send(G.replay(gg)[:3900])
+        except Exception as e: err.append(repr(e)[:200])
+        if err: tg_send('Проблеми з новими стратегіями:\n' + '\n'.join(err))
+        cache.update(one_pass(key, st, now_utc(), want_brief=True)); tg_send(G.ping(gg, st)); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі. Кнопки внизу чату; «Довідка» пояснює, що є що.')
         poll_commands(st, cache); return
-    t_end = time.time() + a.loop * 60; cache = None
+    t_end = time.time() + a.loop * 60; fx = -1
+    def report(e, now):                                                      # an error is told once an hour
+        print('error:', e)
+        if st.get('err') != f'{now:%Y%m%d%H}': tg_send('Монітор: помилка ' + str(e)[:300]); st['err'] = f'{now:%Y%m%d%H}'
     while True:
         now = now_utc()
-        if not trading_hours(now): print('outside the trading hours'); break
-        try: cache = one_pass(key, st, now)
-        except Exception as e:
-            print('error:', repr(e))
-            if st.get('err') != f'{now:%Y%m%d%H}': tg_send(f'Монітор: помилка {repr(e)[:300]}'); st['err'] = f'{now:%Y%m%d%H}'; save_state(st)
-        nxt = (int(time.time()) // 300 + 1) * 300 + 20                       # 20 seconds after the next 5m candle closes
+        if not work_hours(now): print('outside the working hours'); break
+        try:                                                                 # gold and GER40: every minute
+            for e in gg.check(st, tg_send): report(e, now)
+        except Exception as e: report(repr(e), now)
+        save_state(st)
+        if trading_hours(now) and any(G.sw(st)[p] for p in PAIRS) and int(time.time() - 15) // 300 != fx:       # EURUSD, GBPUSD: after every 5m candle
+            fx = int(time.time() - 15) // 300
+            try: cache.update(one_pass(key, st, now_utc()))
+            except Exception as e: report(repr(e), now)
+            save_state(st)
+        nxt = (int(time.time()) // 60 + 1) * 60 + 8                          # 8 seconds after the minute closes
         if nxt > t_end: break
         while time.time() < nxt - 1: poll_commands(st, cache, wait=min(25, nxt - time.time()))        # between two checks the bot answers the buttons
+    gg.save(); save_state(st)
 
 if __name__ == '__main__': main()

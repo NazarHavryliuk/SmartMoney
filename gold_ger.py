@@ -1,0 +1,287 @@
+"""Live part of the four systems (rules are in strat.py): candles, 'Готуйся' / 'Вхід' / 'Відбій' / result messages, switches, ping.
+Candles: Deriv public market data (official, no key). GER40 comes from OANDA instead when the secret OANDA_TOKEN is set (it has the night hours, Deriv has 09:00-22:30 Kyiv only).
+Gold falls back to Twelve Data when Deriv does not answer. The bot never trades: it only writes."""
+import os, json, time, io
+import numpy as np, pandas as pd
+import strat as S, mtf_engine as M
+
+SYS = ('day', 'ath', 'ngt', 'ger')
+NAME = dict(day='Золото, денна', ath='Золото біля максимуму', ngt='Золото, ніч', ger='GER40', EURUSD='EURUSD', GBPUSD='GBPUSD', prep='Попередження «Готуйся»', stop2='Не більше 2 стопів на день')
+HOURS = dict(day='03–05, 10–14, 15–20, ціль 3R', ath='ціль 5R', ngt='02–05, ціль 8R', ger='10–13, ціль 3R', EURUSD='10–14, 15–20', GBPUSD='10–14, 15–20', prep='усі стратегії', stop2='після двох сигнали з позначкою «пропустити»')
+DEFAULT = dict(day=True, ath=True, ngt=True, ger=True, EURUSD=True, GBPUSD=True, prep=True, stop2=False)
+SYM = dict(XAU='frxXAUUSD', GER='OTC_GDAXI', EURUSD='frxEURUSD', GBPUSD='frxGBPUSD', USDJPY='frxUSDJPY', USDCHF='frxUSDCHF')
+URL = 'wss://api.derivws.com/trading/v1/options/ws/public'
+FRESH = 25; MAXOPEN = 2; STEP = {60: 'm1', 300: 'm5', 3600: 'h1'}
+MINRR = dict(day=2, ger=2, ath=3, ngt=5)         # beyond the price where the target is closer than this many stops the entry is late
+COL = ['t', 'o', 'h', 'l', 'c']
+now_utc = lambda: pd.Timestamp.now(tz='UTC').tz_localize(None)
+srv = lambda u: (pd.DatetimeIndex(pd.to_datetime(u)).tz_localize('UTC').tz_convert('America/New_York').tz_localize(None) + pd.Timedelta(hours=7)).as_unit('ns')
+ky = lambda t: M.to_kyiv([pd.Timestamp(t)])[0]
+HM = lambda t: ky(t).strftime('%H:%M')
+sw = lambda st: {**DEFAULT, **st.get('sw', {})}
+
+# ---------------------------------------------------------------- sources
+class Feed:
+    def __init__(s): s.wait = 15; s.ws = None; s.log = {}; s.id = 0
+    def note(s, src, t0, err=None):
+        q = s.log.setdefault(src, dict(ms=[], ok=0, bad=0, err='')); q['ms'] = (q['ms'] + [int((time.time() - t0) * 1000)])[-60:]
+        if err is None: q['ok'] += 1
+        else: q['bad'] += 1; q['err'] = str(err)[:120]
+    def ask(s, req):
+        import websocket
+        t0 = time.time(); lim = 0; k = 0
+        while True:
+            try:
+                if s.ws is None: s.ws = websocket.create_connection(URL, timeout=15)
+                s.id += 1; s.ws.send(json.dumps(dict(req, req_id=s.id))); end = time.time() + 15
+                while time.time() < end:
+                    d = json.loads(s.ws.recv())
+                    if d.get('req_id') != s.id: continue
+                    if d.get('error'): raise ValueError(d['error'].get('code', '') + ': ' + d['error'].get('message', ''))
+                    s.note('Deriv', t0); return d
+                raise TimeoutError('no answer')
+            except ValueError as e:
+                s.note('Deriv', t0, e)
+                if 'RateLimit' in str(e) and lim < 6: lim += 1; time.sleep(s.wait); continue      # long history: about 12 pages a minute are allowed
+                raise
+            except Exception as e:                       # a dropped connection: open a new one once
+                try: s.ws.close()
+                except Exception: pass
+                s.ws = None
+                if k: s.note('Deriv', t0, repr(e)); raise
+                k = 1
+    def deriv(s, key, g, start, end=None):
+        d = s.ask(dict(ticks_history=SYM[key], style='candles', granularity=g, count=int(min(5000, max(20, ((pd.Timestamp(end) if end is not None else now_utc()) - pd.Timestamp(start)).total_seconds() / g + 5))), start=int(pd.Timestamp(start).timestamp()), end=int(pd.Timestamp(end).timestamp()) if end is not None else 'latest'))
+        c = [q for q in d.get('candles') or [] if q['epoch'] % g == 0]     # the first candle of a page may be cut
+        if not c: return pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
+        return pd.DataFrame(dict(u=pd.to_datetime([q['epoch'] for q in c], unit='s'), **{a: [float(q[b]) for q in c] for a, b in (('o', 'open'), ('h', 'high'), ('l', 'low'), ('c', 'close'))}))
+    def tick(s, key):
+        """age in seconds of the last quote, and the quote"""
+        d = s.ask(dict(ticks_history=SYM[key], style='ticks', count=1, end='latest'))
+        if not d['history']['times']: return 1e9, 0.                              # the market is closed
+        return time.time() - d['history']['times'][-1], float(d['history']['prices'][-1])
+    def oanda(s, g, start, end=None):
+        import requests
+        t0 = time.time(); p = dict(granularity={300: 'M5', 60: 'M1', 3600: 'H1'}[g], price='B'); f = lambda t: pd.Timestamp(t).strftime('%Y-%m-%dT%H:%M:%SZ')
+        if end is not None: p.update(to=f(end), count=5000)
+        elif now_utc() - pd.Timestamp(start) < pd.Timedelta(days=15): p.update({'from': f(start)})
+        else: p.update(count=5000)
+        try:
+            r = requests.get(os.environ.get('OANDA_URL', 'https://api-fxpractice.oanda.com') + '/v3/instruments/DE30_EUR/candles', params=p, headers={'Authorization': 'Bearer ' + os.environ['OANDA_TOKEN']}, timeout=20)
+            if r.status_code != 200: raise RuntimeError(f'{r.status_code} {r.text[:80]}')
+            c = r.json()['candles']; s.note('OANDA', t0)
+        except Exception as e: s.note('OANDA', t0, repr(e)); raise
+        return pd.DataFrame(dict(u=pd.to_datetime([q['time'][:19] for q in c]), **{a: [float(q['bid'][a]) for q in c] for a in 'ohlc'}))
+    def twelve(s, g, start, end=None):
+        import requests
+        t0 = time.time(); p = dict(symbol='XAU/USD', interval={300: '5min', 60: '1min', 3600: '1h'}[g], outputsize=5000 if now_utc() - pd.Timestamp(start) > pd.Timedelta(hours=8) else 120, timezone='UTC', order='ASC', apikey=os.environ.get('TWELVE_KEY', ''))
+        if end is not None: p['end_date'] = pd.Timestamp(end).strftime('%Y-%m-%d %H:%M:%S')
+        j = requests.get('https://api.twelvedata.com/time_series', params=p, timeout=30).json()
+        if 'values' not in j: s.note('Twelve Data', t0, j.get('message')); raise RuntimeError('Twelve Data XAU/USD: ' + str(j.get('message'))[:120])
+        s.note('Twelve Data', t0); d = pd.DataFrame(j['values']); return pd.DataFrame(dict(u=pd.to_datetime(d['datetime']), o=d.open.astype(float), h=d.high.astype(float), l=d.low.astype(float), c=d.close.astype(float)))
+
+def ger_src(): return 'OANDA' if os.environ.get('OANDA_TOKEN') else 'Deriv'
+
+class GG:
+    DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 1.6}
+    def __init__(s, store, feed=None, now=now_utc, pause=5.5):
+        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0
+    # ---- candles
+    def path(s, key, g): return os.path.join(s.store, f"{key}_{STEP[g]}_{s.src['GER'] if key == 'GER' else 'x'}.csv")
+    def page(s, key, g, start, end=None):
+        if key == 'GER' and s.src['GER'] == 'OANDA': return s.f.oanda(g, start, end)
+        try:
+            r = s.f.deriv(key, g, start, end)
+            if key == 'XAU': s.src['XAU'] = 'Deriv'
+            return r
+        except Exception:
+            if key != 'XAU' or not os.environ.get('TWELVE_KEY') or (g != 300 and end is None and time.time() - s.tw < 50): raise
+            if time.time() - s.tw < (0 if end is not None else 280) and g == 300: raise            # the free plan has 800 requests a day
+            s.tw = time.time(); r = s.f.twelve(g, start, end); s.src['XAU'] = 'Twelve Data'; return r
+    def candles(s, key, g, days=None):
+        """stored candles + the newest ones; missing history is loaded page by page. Server clock, the last candle may be forming"""
+        days = days or s.DAYS[key, g]; now = s.now(); start = now - pd.Timedelta(days=days); f = s.path(key, g); d = s.mem.get((key, g))
+        if d is None:
+            d = pd.read_csv(f, parse_dates=['u']) if g != 60 and key in ('XAU', 'GER') and os.path.exists(f) else pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
+        hole = len(d) == 0 or d.u.iloc[0] > start + pd.Timedelta(days=5) and not getattr(s, 'short_' + key + str(g), False)
+        a = d.u.iloc[-1] - pd.Timedelta(seconds=3 * g) if len(d) and not hole else start
+        new = s.page(key, g, a); 
+        if len(new):
+            n = 0
+            while new.u.iloc[0] > a + pd.Timedelta(days=4 if a == start else 0, seconds=2 * g) and n < 45:
+                time.sleep(s.pause); more = s.page(key, g, a, new.u.iloc[0] - pd.Timedelta(seconds=1)); more = more[more.u < new.u.iloc[0]]; n += 1
+                if not len(more): break
+                new = pd.concat([more, new], ignore_index=True)
+            if a == start and new.u.iloc[0] > start + pd.Timedelta(days=5): setattr(s, 'short_' + key + str(g), True)      # the source has no older candles: do not ask again
+            d = pd.concat([d[d.u < new.u.iloc[0]], new], ignore_index=True) if len(d) else new
+        d = d[d.u >= start - pd.Timedelta(days=5)]; t = srv(d.u.values); ok = np.asarray(t.dayofweek < 5); d = d[ok].reset_index(drop=True); s.mem[key, g] = d
+        if hole and g != 60 and key in ('XAU', 'GER'): s.save()                        # a stopped job must not load it again
+        r = d.rename(columns={'u': 't'}); r['t'] = srv(d.u.values); return r
+    def save(s):
+        os.makedirs(s.store, exist_ok=True)
+        for (k, g), d in s.mem.items():
+            if g != 60 and k in ('XAU', 'GER'): d.to_csv(s.path(k, g), index=False)
+    def ctx(s, key, m5, h1=None):
+        t = srv([s.now()])[0]; closed = m5.t.iloc[-1] + pd.Timedelta(minutes=5) <= t; x = S.Ctx(m5, h1, closed=closed)
+        if key == 'GER' and s.src['GER'] == 'Deriv': x.A = x.A * 1.09                        # the day range without the night is 8-9% smaller
+        x.age = (t - m5.t.iloc[-1]).total_seconds() / 60 - 5; s.x[key] = x; return x
+    # ---- one check
+    def scan(s, st):
+        """-> entries, zones to announce. Every instrument is on its own: a failure of one source does not stop the other"""
+        on = sw(st); E, Pz, dead, err = [], [], {}, []; now = s.now(); k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); hm = k.hour * 60 + k.minute; since = np.datetime64(srv([now - pd.Timedelta(hours=22)])[0].to_datetime64(), 'ns')
+        if on['ger'] and (540 <= hm <= 1330) or any(o['m'] == 'GER' for o in st.get('open', [])):
+            try:
+                x = s.ctx('GER', s.candles('GER', 300))
+                e, today = S.ger(x, since); E += e; Pz += S.ger_prep(x, today); s.info['ger'] = today
+            except Exception as e: err.append('GER40: ' + repr(e)[:160])
+        if on['day'] or on['ath'] or on['ngt'] or any(o['m'] == 'XAU' for o in st.get('open', [])):
+            try:
+                if s.mem.get(('XAU', 3600)) is None or s.info.get('h1') != f'{now:%Y%m%d%H}': s.h1 = s.candles('XAU', 3600); s.info['h1'] = f'{now:%Y%m%d%H}'
+                x = s.ctx('XAU', s.candles('XAU', 300), s.h1)
+                if on['day']: e, K, F = S.day(x, since); E += e; Pz += S.day_prep(x, K, F); s.info['day'] = (K, F)
+                if on['ath']: e, Z, q = S.ath(x, since); E += e; Pz += S.ath_prep(x, Z); s.info['ath'] = q
+                if on['ngt'] and 110 <= hm <= 302:
+                    fx = {p: s.candles(p, 300, 9) for p in ('EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF')} if s.info.get('fxt', '') != f'{now:%Y%m%d%H}{now.minute // 30}' else s.info['fx']
+                    s.info['fx'] = fx; s.info['fxt'] = f'{now:%Y%m%d%H}{now.minute // 30}'; m1 = s.candles('XAU', 60); t = srv([now])[0]; m1 = m1[m1.t + pd.Timedelta(minutes=1) <= t].tail(720)
+                    LV = {tf: S.levels(x.mix, tf) for tf in ('1h', '4h', '1D')}; E += S.night(x, m1, fx, since, LV); Pz += S.night_prep(x, LV['4h'], fx)
+            except Exception as e: err.append('Золото: ' + repr(e)[:160])
+        return [e for e in E if on[e['sys']]], [p for p in Pz if on[p['sys']]], err
+    def check(s, st, send):
+        """send(text, png, markup, quiet)"""
+        T0 = time.time(); on = sw(st); E, Pz, err = s.scan(st); now = srv([s.now()])[0]; quiet = bool(st.get('paused')); sent = st.setdefault('sent', []); op = st.setdefault('open', []); pr = st.setdefault('prep', {}); today = f'{ky(now):%Y%m%d}'
+        say = (lambda *a, **k: None) if quiet else send
+        for o in list(op):                                                     # the open ones: stop or target
+            x = s.x.get(o['m'])
+            if x is None: continue
+            d = x.all; w = d[d.t >= pd.Timestamp(o['from'])]
+            for t, h, l in zip(w.t, w.h.values, w.l.values):
+                stop = l <= o['S'] if o['u'] > 0 else h >= o['S']; tg = h >= o['T'] if o['u'] > 0 else l <= o['T']
+                if not (stop or tg): continue
+                op.remove(o); r = -1 if stop else S.RR[o['sys']]
+                if stop: st.setdefault('stops', {})[today] = st.get('stops', {}).get(today, 0) + 1
+                st['hist'] = (st.get('hist', []) + [dict(sys=o['sys'], t=o['t'], x=str(t), r=r)])[-300:]
+                say(f"{'🛑' if stop else '🏁'} {title(o)} від {o['hm']}: {'стоп, −1R' if stop else f'ціль, +{r}R'}" + ('\nСьогодні вже 2 стопи.' if stop and st['stops'][today] == 2 and on['stop2'] else ''), None, None, False); break
+        for e in E:
+            step = 1 if e['sys'] == 'ngt' else 0 if e.get('typ') == 'A' else 5; tc = pd.Timestamp(e['t']) + pd.Timedelta(minutes=step); eid = f"{e['sys']}{e['typ'][:4]}{e['u']}:{pd.Timestamp(e['t']):%Y%m%d%H%M}"
+            if eid in sent: continue
+            if e['sys'] == 'ngt' and any(abs((tc - pd.Timestamp(q)).total_seconds()) < 1800 for q in [st.get('lastn', '2000-01-01')]): continue
+            if e['sys'] == 'ath' and any(o['sys'] == 'ath' for o in op): sent.append(eid); continue
+            late = (now - tc).total_seconds() / 60 - (5 if e.get('typ') == 'A' else 0); sent.append(eid)
+            if late > FRESH: continue
+            e['m'] = 'GER' if e['sys'] == 'ger' else 'XAU'; x = s.x[e['m']]; u, d = e['u'], e['d']; e['S'] = e['E'] - u * d; e['T'] = e['E'] + u * S.RR[e['sys']] * d; skip = ''
+            if len(op) >= MAXOPEN: skip = 'вже відкрито 2 угоди'
+            elif on['stop2'] and st.get('stops', {}).get(today, 0) >= 2: skip = 'сьогодні вже 2 стопи'
+            for k in [k for k, p in pr.items() if p['sys'] == e['sys']]: pr.pop(k)
+            if e['sys'] == 'ngt': st['lastn'] = str(tc)
+            mk = None
+            if not skip:
+                fr = tc if step else tc + pd.Timedelta(minutes=5); fr = fr.ceil('5min') if e['sys'] == 'ngt' else fr
+                op.append(dict(id=eid, sys=e['sys'], m=e['m'], u=u, E=e['E'], S=e['S'], T=e['T'], t=str(tc), hm=HM(now if e.get('typ') == 'A' else tc), **{'from': str(fr)})); mk = dict(inline_keyboard=[[dict(text='Не брав цю угоду', callback_data='no:' + eid)]])
+            say(entry_text(e, x, late, skip, st, s), picture(e, x), mk, False)
+        cur = {f"{today}{p['id']}": p for p in Pz}
+        for k, p in list(pr.items()):                                          # a zone that no longer works
+            if k in cur: continue
+            x = s.x.get('GER' if p['sys'] == 'ger' else 'XAU'); why = ''
+            if not k.startswith(today): pr.pop(k); continue
+            hm = ky(now).hour * 60 + ky(now).minute
+            if err and x is None: continue
+            if p['sys'] == 'ger': why = 'вікно 10–13 закінчилось' if hm > 782 else 'ціна надто довго під рівнем' if (s.info.get('ger') or {}).get('over') else 'потік 4h змінився' if (s.info.get('ger') or {}).get('F4', 1) <= 0 else 'ціна відійшла від рівня' if x.price > p['lv'] + .35 * p['A'] else ''
+            elif p['sys'] == 'ngt': why = 'ніч закінчилась' if hm > 302 else ''
+            elif p['sys'] == 'ath': why = 'розвороту вгору не вийшло' if s.x.get('XAU') is not None else ''
+            else: why = 'вікно для входу закрилось' if not S.in_day_window(hm) else 'ціна відійшла від рівня' if abs(x.price - p['lv']) > .35 * p['A'] else ''
+            if why:
+                pr.pop(k)
+                if on['prep']: say(f"✖️ {HM(now)} Відбій: {title(p)}. {why[0].upper() + why[1:]}.", None, None, True)
+        if on['prep'] and len(op) < MAXOPEN:
+            for k, p in cur.items():
+                if k in pr or 'P' + k in sent: continue
+                if p['sys'] == 'ath' and (now - pd.Timestamp(st.get('lasta', '2000-01-01'))).total_seconds() < 3600: continue      # near the record zones follow one another: one an hour is enough
+                if p['sys'] == 'ath': st['lasta'] = str(now)
+                sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A') else p[q] for q in ('sys', 'u', 'lv', 'A')}
+                say(prep_text(p, s), None if p['E'] is None else picture(p, s.x['GER' if p['sys'] == 'ger' else 'XAU'], True), None, p['sys'] == 'ngt')
+        m = st.setdefault('m', {}); m['ticks'] = (m.get('ticks', []) + [int(time.time())])[-1500:]; m['dur'] = (m.get('dur', []) + [round(time.time() - T0, 1)])[-120:]
+        if err: m['err'] = (m.get('err', []) + [f'{ky(now):%d.%m %H:%M} {q}' for q in err])[-30:]
+        return err
+
+# ---------------------------------------------------------------- texts
+def P(sys, x): return f'{x:.1f}' if sys == 'ger' else f'{x:.2f}'
+def title(e): return NAME[e['sys']] + ', ' + ('купівля' if e['u'] > 0 else 'продаж')
+def volume(st, e):
+    r = st.get('risk')
+    if not r: return 'Щоб я рахував об\'єм, напиши один раз: /risk 100000 0.25 (рахунок і % ризику)'
+    usd = r[0] * r[1] / 100
+    return f"Ризик {r[1]:g}% = {usd:.0f}$: " + (f"{usd / (e['d'] * 100):.2f} лота (100 унцій у лоті)" if e['sys'] != 'ger' else f"{usd / e['d']:.2f}$ на пункт")
+def warn(e, x, s):
+    w = ''
+    if x.age > 7: w += f"\n⚠️ Котирування відстають на {x.age:.0f} хв, звір ціну в MT5"
+    if e['sys'] == 'ger' and s.src['GER'] == 'Deriv': w += '\n⚠️ Без нічних свічок: звір у MT5, що останній імбаланс 4h угору'
+    return w
+def prep_text(p, s):
+    x = s.x['GER' if p['sys'] == 'ger' else 'XAU']; y = p['sys']; t = f"⏳ {HM(srv([s.now()])[0])} Готуйся: {title(p)}\nЦіна зараз {P(y, x.price)}. {p['what'][0].upper() + p['what'][1:]}\n"
+    if p['E'] is not None: u, d = p['u'], p['d']; t += f"Орієнтовно вхід {P(y, p['E'])}, стоп {P(y, p['E'] - u * d)}, ціль {P(y, p['E'] + u * S.RR[y] * d)}, 1 до {S.RR[y]}\n"
+    return t + f"{p['how']}\nШанс угоди {'до ' if p['sys'] == 'ger' and s.src['GER'] == 'Deriv' else ''}{p['ch']}, {p['lead']}" + warn(p, x, s)
+def entry_text(e, x, late, skip, st, s):
+    y, u = e['sys'], e['u']; lim = (e['T'] + u * 0 + MINRR[y] * e['S']) / (1 + MINRR[y]); past = u * (x.price - lim) > 0
+    t = f"{'⏭ Пропусти' if skip else '🟢 Вхід' if u > 0 else '🔴 Вхід'}: {title(e)} за {P(y, e['E'])}\n" + (f'Причина: {skip}\n' if skip else '')
+    t += f"Стоп {P(y, e['S'])} ({e['d']:.1f} {'п' if y == 'ger' else '$'}), ціль {P(y, e['T'])}, 1 до {S.RR[y]}\n{e['why'][0].upper() + e['why'][1:]}\nЦіна зараз {P(y, x.price)}. " + ('Уже пізно, не брати' if past else f"Брати, поки не {'вище' if u > 0 else 'нижче'} {P(y, lim)}")
+    if late > 2: t += f'\nСигнал був {late:.0f} хв тому'
+    return t + ('' if skip else '\n' + volume(st, e)) + warn(e, x, s)
+
+def status(s, st):
+    out = []; x = s.x.get('XAU')
+    if x is not None:
+        A = x.A[-1]; t = [f"🥇 Золото {x.price:.2f}, денний хід {A:.0f}$"]; K, F = s.info.get('day', ([], pd.DataFrame()))
+        for u, nm in ((1, 'вище'), (-1, 'нижче')):
+            q = F[(F.u == u) & (u * (F.L - x.price) > 0)] if len(F) else F
+            if len(q): r = q.loc[(u * q.L).idxmin()]; t.append(f"Денний фрактал {nm}: {r.L:.2f} ({abs(r.L - x.price) / A:.1f} ходу, від {pd.Timestamp(r.t):%d.%m})")
+        w = (x.dk == x.dk[-1]) & (x.mk > 120) & (x.mk <= 600)
+        if w.sum() > 60: t.append(f"Азія 02–10: {x.l[w].min():.2f} – {x.h[w].max():.2f}")
+        t.append(f"Спокійний місяць для пробою Азії: {'так' if x.vr[-1] < 1 else 'ні'}")
+        if s.info.get('ath') is not None: t.append(f"До історичного максимуму {s.info['ath']:.1f} ходу: стратегія {'працює' if s.info['ath'] < .5 else 'спить'}")
+        out.append('\n'.join(t))
+    g, x = s.info.get('ger'), s.x.get('GER')
+    if x is not None and g: out.append(f"🇩🇪 GER40 {x.price:.1f}, денний хід {g['A']:.0f} п\nПотік 4h: {'вгору, шукаємо купівлю' if g['F4'] > 0 else 'вниз, сьогодні без угод'}\nМінімум 09–10 ({pd.Timestamp(g['day']):%d.%m}): {g['L']:.1f}{', знято' if g['sw'] is not None else ''}")
+    op = st.get('open', []); out.append('Відкриті за моїм обліком: ' + ('; '.join(f"{title(o)} {P(o['sys'], o['E'])}" for o in op) if op else 'немає'))
+    return '\n\n'.join(out)
+
+def panel(st):
+    on = sw(st); return dict(text='Натисни, щоб увімкнути або вимкнути:', markup=dict(inline_keyboard=[[dict(text=f"{'✅' if on[k] else '⬜️'} {NAME[k]} · {HOURS[k]}", callback_data='sw:' + k)] for k in DEFAULT]))
+def toggle(st, k):
+    if k in DEFAULT: st.setdefault('sw', {})[k] = not sw(st)[k]
+
+def ping(s, st, asked=None, rtt=None):
+    m = st.get('m', {}); T = [t for t in m.get('ticks', []) if t > time.time() - 3600]; g = np.diff(T); t = ['🏓 Пінг']; bad = []
+    if asked is not None: t.append(f"Твоє повідомлення дійшло за {max(0, asked):.0f} с" + (f", Telegram відповідає за {rtt:.0f} мс" if rtt else ''))
+    t.append(f"Опитування: щохвилини. За годину {len(T)} перевірок" + (f", найдовша пауза {g.max() / 60:.1f} хв" if len(g) else ''))
+    if len(g) and g.max() > 240: bad.append('була довга пауза')
+    if m.get('ticks'): a = time.time() - m['ticks'][-1]; t.append(f"Остання перевірка {a:.0f} с тому, тривала {m['dur'][-1]} с (в середньому {np.mean(m['dur']):.1f})")
+    for key, nm in (('XAU', 'Золото'), ('GER', 'GER40')):
+        try:
+            if s.src[key] == 'Deriv': a, p = s.f.tick(key); t.append(f"{nm}: котирування {p:.2f}, вік {a:.0f} с" if a < 600 else f"{nm}: ринок закритий" if a > 1e8 else f"{nm}: котирування стоять {a / 60:.0f} хв (закрито або збій)")
+            elif s.x.get(key) is not None: t.append(f"{nm}: джерело {s.src[key]}, остання свічка {'вчасна' if s.x[key].age < 2 else f'відстає на {s.x[key].age:.0f} хв'}")
+        except Exception as e: t.append(f"{nm}: джерело не відповідає ({repr(e)[:60]})"); bad.append(nm + ' без даних')
+    for k, q in s.f.log.items(): t.append(f"{k}: відповідь {np.median(q['ms']):.0f} мс, збоїв {q['bad']} з {q['ok'] + q['bad']}" + (f" ({q['err']})" if q['bad'] else ''))
+    day = f"{pd.Timestamp.now(tz='Europe/Kiev'):%d.%m}"; er = [e for e in m.get('err', []) if e.startswith(day)]; t.append(f"Помилок сьогодні: {len(er)}" + (f". Остання: {er[-1]}" if er else ''))
+    t.append(f"Ця робота GitHub триває {(time.time() - s.boot) / 60:.0f} хв із 50, далі її змінить наступна"); on = sw(st); t.append('Увімкнено: ' + (', '.join(NAME[k] for k in SYS + ('EURUSD', 'GBPUSD') if on[k]) or 'нічого') + (' (пауза)' if st.get('paused') else ''))
+    t.append('Висновок: ' + ('увага, ' + ', '.join(bad) if bad else 'усе працює')); return '\n'.join(t)
+
+def replay(s, days=35):
+    """signals of the stored candles with their results (night needs minutes and is not here)"""
+    on = {}; L = [f'Сигнали за {days} днів на цих котируваннях (без нічної):']; since = np.datetime64(srv([s.now() - pd.Timedelta(days=days)])[0].to_datetime64(), 'ns'); x = s.ctx('XAU', s.candles('XAU', 300), s.candles('XAU', 3600)); g = s.ctx('GER', s.candles('GER', 300)); tot = 0
+    for e in sorted(S.day(x, since)[0] + S.ath(x, since)[0] + S.ger(g, since)[0], key=lambda q: q['t']):
+        q = g if e['sys'] == 'ger' else x; i = int(np.searchsorted(q.t, e['t'])) + 1; u, d = e['u'], e['d']; lo = u * ((q.l if u > 0 else q.h)[i:] - e['E']) <= -d; hi = u * ((q.h if u > 0 else q.l)[i:] - e['E']) >= S.RR[e['sys']] * d
+        a = np.argmax(lo) if lo.any() else 10**9; b = np.argmax(hi) if hi.any() else 10**9; r = None if a == b else -1 if a < b else S.RR[e['sys']]; tot += r or 0
+        L.append(f"{ky(pd.Timestamp(e['t']) + pd.Timedelta(minutes=5)):%d.%m %H:%M} {title(e)} {P(e['sys'], e['E'])}, стоп {P(e['sys'], e['E'] - u * d)}: {'ще відкрита' if r is None else f'{r:+d}R'}")
+    return '\n'.join(L + [f'Разом {tot:+d}R'])
+
+def picture(e, x, prep=False, n=110):
+    try:
+        import chart as C, matplotlib.pyplot as plt; y, u, E, d = e['sys'], e['u'], e['E'], e['d']; q = x.all.tail(n).reset_index(drop=True); fig, ax = plt.subplots(figsize=(9.6, 5.6), dpi=105); fig.patch.set_facecolor(C.BG); C._style(ax)
+        ax.yaxis.set_major_formatter(C.matplotlib.ticker.FormatStrFormatter('%.0f')); C._candles(ax, *[q[z].values for z in 'ohlc']); m = len(q); T = E + u * S.RR[y] * d; St = E - u * d; lo, hi = min(q.l.min(), St), max(q.h.max(), St); R = hi - lo; tv = min(max(T, lo - .35 * R), hi + .35 * R)
+        lv = e.get('lv'); lv = lv if lv is not None and lo - .4 * R < lv < hi + .4 * R else None; v = [lo, hi, tv] + ([lv] if lv else []); p = (max(v) - min(v)) * .06; ax.set_ylim(min(v) - p, max(v) + p); ax.set_xlim(-1, m + 30); x0 = m - .5 if prep else max(0, int(np.searchsorted(q.t.values, np.datetime64(pd.Timestamp(e['t'])), side='right')) - .5)
+        al = .10 if prep else .20; ax.add_patch(C.Rectangle((x0, min(E, St)), m + 12 - x0, d, fc=C.STOPC, alpha=al, lw=0)); ax.add_patch(C.Rectangle((x0, min(E, tv)), m + 12 - x0, abs(tv - E), fc=C.TARGET, alpha=al * .8, lw=0)); lab = [(E, f"{'≈ ' if prep else ''}вхід {P(y, E)}", C.TXT), (St, f'стоп {P(y, St)}', C.STOPC), (tv, f"ціль {P(y, T)}" + ('' if tv == T else ' ↑' if u > 0 else ' ↓'), C.TARGET)]
+        if lv: ax.hlines(lv, 0, m + 12, color=C.LEVEL, lw=1.6); ax.text(1, lv, f' {P(y, lv)}', color=C.LEVEL, fontsize=9.5, va='bottom')
+        for a, c in ((E, C.TXT), (St, C.STOPC), (tv, C.TARGET)): ax.hlines(a, x0, m + 12, color=c, lw=1.2, ls='--' if prep else '-')
+        C._labels(ax, lab, m + 29.5); k = M.to_kyiv(q.t.values); tk = [i for i in range(m) if k[i].minute == 0 and k[i].hour % 2 == 0]; ax.set_xticks(tk); ax.set_xticklabels([f'{k[i]:%H:%M}' for i in tk])
+        fig.text(.02, .965, f"{title(e)}{' · готуйся' if prep else ''} · 5m, час Київ", color=C.TXT, fontsize=12.5, fontweight='bold', va='center'); fig.subplots_adjust(left=.02, right=.93, top=.925, bottom=.06); b = io.BytesIO(); fig.savefig(b, format='png', facecolor=C.BG); plt.close(fig); return b.getvalue()
+    except Exception as er: print('picture failed:', repr(er)[:200]); return None
