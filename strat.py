@@ -138,7 +138,7 @@ def flow4(x):
 
 # ---------------------------------------------------------------- GER40
 def ger(x, since):
-    out = []; F4 = flow4(x); b5, b15 = done_bars(x, '5min'), done_bars(x, '15min'); z5, z15 = zones(b5, -1, x.n), zones(b15, -1, x.n); h, l, c, o = x.h, x.l, x.c, x.o
+    out = []; F4 = x.F4 if getattr(x, 'F4', None) is not None else flow4(x); b5, b15 = done_bars(x, '5min'), done_bars(x, '15min'); z5, z15 = zones(b5, -1, x.n), zones(b15, -1, x.n); h, l, c, o = x.h, x.l, x.c, x.o
     body = pd.Series(np.abs(c - o)).rolling(20).mean().shift(1).values; fh = np.full(x.n, np.nan); w = frac(h); fh[w + 2] = h[w]; fh = pd.Series(fh).ffill().values; e15 = np.zeros(x.n, bool); e15[b15['e']] = True; today = None
     for dd in np.unique(x.dk[x.t >= since]):
         ix = np.where(x.dk == dd)[0]; w = ix[(x.mk[ix] > 540) & (x.mk[ix] <= 600)]; A = x.A[ix[0]]

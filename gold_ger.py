@@ -1,5 +1,6 @@
 """Live part of the four systems (rules are in strat.py): candles, 'Готуйся' / 'Вхід' / 'Відбій' / result messages, switches, ping.
-Candles: Deriv public market data (official, no key). GER40 comes from OANDA instead when the secret OANDA_TOKEN is set (it has the night hours, Deriv has 09:00-22:30 Kyiv only).
+Gold: Deriv public market data (official, no key). GER40: biquote.io (a broker's MT5 feed, no key, with the night hours), moved to the level of Deriv, whose prices stand within
+a few points of the user's MT5; each source checks the other. If biquote does not answer, GER40 is read from Deriv alone (09:00-22:30 Kyiv only).
 Gold falls back to Twelve Data when Deriv does not answer. The bot never trades: it only writes."""
 import os, json, time, io
 import numpy as np, pandas as pd
@@ -18,6 +19,7 @@ now_utc = lambda: pd.Timestamp.now(tz='UTC').tz_localize(None)
 srv = lambda u: (pd.DatetimeIndex(pd.to_datetime(u)).tz_localize('UTC').tz_convert('America/New_York').tz_localize(None) + pd.Timedelta(hours=7)).as_unit('ns')
 ky = lambda t: M.to_kyiv([pd.Timestamp(t)])[0]
 HM = lambda t: ky(t).strftime('%H:%M')
+eid_of = lambda e: f"{e['sys']}{e['typ'][:4]}{e['u']}:{pd.Timestamp(e['t']):%Y%m%d%H%M}"
 sw = lambda st: {**DEFAULT, **st.get('sw', {})}
 
 # ---------------------------------------------------------------- sources
@@ -60,6 +62,20 @@ class Feed:
         d = s.ask(dict(ticks_history=SYM[key], style='ticks', count=1, end='latest'))
         if not d['history']['times']: return 1e9, 0.                              # the market is closed
         return time.time() - d['history']['times'][-1], float(d['history']['prices'][-1])
+    def ticks(s, key, start, end):
+        d = s.ask(dict(ticks_history=SYM[key], style='ticks', count=5000, start=int(pd.Timestamp(start).timestamp()), end=int(pd.Timestamp(end).timestamp())))['history']
+        return np.array(d['times'], float), np.array(d['prices'], float)
+    def biq(s, g, n):
+        """GER40 of biquote.io, mid prices, UTC. It keeps about a day of 5m and a week of 1h candles"""
+        import requests
+        t0 = time.time()
+        try:
+            q = requests.get('https://biquote.io/api/DE30/ohlc', params=dict(interval={300: '5m', 3600: '1h'}[g], limit=n), timeout=15)
+            if q.status_code != 200: raise RuntimeError(f'{q.status_code} {q.text[:80]}')
+            b = q.json()['bars']; assert len(b), 'no candles'
+        except Exception as e: s.note('biquote', t0, repr(e)); raise
+        s.note('biquote', t0); d = pd.DataFrame(dict(u=pd.to_datetime([x['openTime'] for x in b], utc=True).tz_localize(None), **{a: [float(x[k]) for x in b] for a, k in (('o', 'open'), ('h', 'high'), ('l', 'low'), ('c', 'close'))}))
+        return d.sort_values('u').drop_duplicates('u').reset_index(drop=True)
     def oanda(s, g, start, end=None):
         import requests
         t0 = time.time(); p = dict(granularity={300: 'M5', 60: 'M1', 3600: 'H1'}[g], price='B'); f = lambda t: pd.Timestamp(t).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -80,14 +96,30 @@ class Feed:
         if 'values' not in j: s.note('Twelve Data', t0, j.get('message')); raise RuntimeError('Twelve Data XAU/USD: ' + str(j.get('message'))[:120])
         s.note('Twelve Data', t0); d = pd.DataFrame(j['values']); return pd.DataFrame(dict(u=pd.to_datetime(d['datetime']), o=d.open.astype(float), h=d.high.astype(float), l=d.low.astype(float), c=d.close.astype(float)))
 
-def ger_src(): return 'OANDA' if os.environ.get('OANDA_TOKEN') else 'Deriv'
+def clean(t, p, thr, now):
+    """wrong quotes of the source: the price jumps away in ONE tick and comes back in ONE tick within 3 minutes (28.12.2026 12:01: GER40 -85 points for 35 seconds,
+    no other broker had it). A real move passes through the prices between. -> (mask of good ticks, a jump is still open)"""
+    ok = np.ones(len(p), bool); i = 1; hold = False
+    while i < len(p):
+        a = p[i - 1]; st = p[i] - a
+        if abs(st) > thr and t[i] - t[i - 1] <= 30:
+            j = i + 1; back = -1
+            while j < len(p) and t[j] - t[i] <= 180:
+                if abs(p[j] - p[j - 1]) > .7 * thr and (p[j] - p[j - 1]) * st < 0 and abs(p[j] - a) < .5 * thr: back = j; break
+                j += 1
+            if back > 0: ok[i:back] = False; i = back + 1; continue
+            if now - t[i] <= 180: ok[i:] = False; hold = True; break       # too early to know: wait up to 3 minutes
+        i += 1
+    return ok, hold
+
+def ger_src(): return 'Deriv'
 
 class GG:
     DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 1.6}
     def __init__(s, store, feed=None, now=now_utc, pause=5.5):
-        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0
+        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0; s.fix = {}; s.bad = {}; s.off = None; s.why = ''
     # ---- candles
-    def path(s, key, g): return os.path.join(s.store, f"{key}_{STEP[g]}_{s.src['GER'] if key == 'GER' else 'x'}.csv")
+    def path(s, key, g): return os.path.join(s.store, f"{key}_{STEP[g]}_{'Deriv' if key == 'GER' else 'x'}.csv")
     def page(s, key, g, start, end=None):
         if key == 'GER' and s.src['GER'] == 'OANDA': return s.f.oanda(g, start, end)
         try:
@@ -121,6 +153,94 @@ class GG:
         os.makedirs(s.store, exist_ok=True)
         for (k, g), d in s.mem.items():
             if g != 60 and k in ('XAU', 'GER'): d.to_csv(s.path(k, g), index=False)
+            elif k == 'GERb': d.to_csv(os.path.join(s.store, f'GERb_{STEP[g]}.csv'), index=False)
+    def fixed(s, key, g, d):
+        """puts the repaired candles over the ones of the source"""
+        fx = s.fix.get(key, {})
+        if not fx or key == 'GER' and s.src['GER'] != 'Deriv' or not len(d): return d
+        d = d.copy(); T = d.t.astype(str).values
+        for i in range(max(0, len(d) - 1500), len(d)):
+            q = fx.get(f'{g}|{T[i]}')
+            if q: d.loc[d.index[i], ['o', 'h', 'l', 'c']] = q
+        return d
+    def repair(s, key, x):
+        """looks at the ticks of the wide 5m candles of the last 4 hours and rebuilds a candle that holds wrong quotes. -> True when something changed"""
+        if s.src[key] != 'Deriv' or not hasattr(s.f, 'ticks'): return False
+        A = x.A[-1]; d = x.all.tail(48); u = s.mem[key, 300].u.tail(48).values; now = s.now(); fx = s.fix.setdefault(key, {}); done = s.fix.setdefault('ok', []); ch = False; n = 0
+        if not np.isfinite(A) or len(u) != len(d): return False
+        for q, t0, h, l in zip(u, d.t, d.h.values, d.l.values):
+            q = pd.Timestamp(q); nm = f'{key}{q}'
+            if h - l <= .08 * A or nm in done or n >= 6: continue
+            n += 1; tt, p = s.f.ticks(key, q - pd.Timedelta(seconds=60), min(now, q + pd.Timedelta(minutes=8))); e = q.timestamp()
+            if len(p) < 5: continue
+            ok, hold = clean(tt, p, .08 * A, pd.Timestamp(now).timestamp())
+            if now > q + pd.Timedelta(minutes=8): done.append(nm); del done[:-400]
+            w = (tt >= e) & (tt < e + 300)
+            if (w & ~ok).any():
+                for g in (300, 60):
+                    for z in range(0, 300, g):
+                        v = p[ok & (tt >= e + z) & (tt < e + z + g)]; k = f"{g}|{t0 + pd.Timedelta(seconds=z)}"
+                        if not len(v): prev = p[ok & (tt < e + z)]; v = prev[-1:]
+                        if len(v): b = [float(v[0]), float(v.max()), float(v.min()), float(v[-1])]; ch |= fx.get(k) != b; fx[k] = b
+                s.bad[key] = (t0, hold)
+            elif any(f"{g}|{t0 + pd.Timedelta(seconds=z)}" in fx for g in (300, 60) for z in range(0, 300, g)):          # the jump was real after all
+                for g in (300, 60):
+                    for z in range(0, 300, g): fx.pop(f"{g}|{t0 + pd.Timedelta(seconds=z)}", None)
+                ch = True
+        for k in list(fx)[:-400]: fx.pop(k)
+        return ch
+    def keep(s, g):
+        """stored + new candles of biquote"""
+        k = ('GERb', g); f = os.path.join(s.store, f'GERb_{STEP[g]}.csv'); d = s.mem.get(k)
+        if d is None: d = pd.read_csv(f, parse_dates=['u']) if os.path.exists(f) else pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
+        gap = (s.now() - d.u.iloc[-1]).total_seconds() / g if len(d) else 1e9; new = s.f.biq(g, 1000 if gap > 15 else 20)
+        d = pd.concat([d[d.u < new.u.iloc[0]], new], ignore_index=True) if len(d) else new; d = d[d.u >= s.now() - pd.Timedelta(days=60)].reset_index(drop=True); s.mem[k] = d; return d
+    def ger_view(s):
+        """GER40 from two sources: night, 4h flow and the day range from biquote, older days from Deriv"""
+        try: dv = s.candles('GER', 300)
+        except Exception:
+            dv = None
+            if s.mem.get(('GER', 300)) is None: raise
+            dv = s.mem['GER', 300].rename(columns={'u': 't'}); dv['t'] = srv(s.mem['GER', 300].u.values)
+        try:
+            b5 = s.keep(300); f = f'{s.now():%Y%m%d%H}'
+            if s.info.get('b1') != f: s.keep(3600); s.info['b1'] = f
+            b1 = s.mem['GERb', 3600]; age = (s.now() - b5.u.iloc[-1]).total_seconds() / 60
+            if age > 12: raise RuntimeError(f'biquote is {age:.0f} min late')
+        except Exception as e:
+            s.src['GER'] = 'Deriv'; s.why = repr(e)[:100]; d = s.fixed('GER', 300, dv); x = s.ctx('GER', d)
+            try:
+                if s.repair('GER', x): x = s.ctx('GER', s.fixed('GER', 300, dv))
+            except Exception as e: s.f.note('Deriv', time.time(), 'тики: ' + repr(e)[:80])
+            return x
+        s.src['GER'] = 'biquote'
+        def mv(d):
+            q = d.rename(columns={'u': 't'}); t = srv(d.u.values); q['t'] = t; return q[np.asarray(t.dayofweek < 5)].reset_index(drop=True)
+        b5, b1 = mv(b5), mv(b1); m = b5[['t', 'c']].merge(dv[['t', 'c']], on='t').tail(60)
+        if len(m) >= 6: s.off = float((m.c_x - m.c_y).median())
+        off = s.off or 0.
+        for q in (b5, b1): q[['o', 'h', 'l', 'c']] -= off
+        a5, a1 = b5.t.iloc[0], b1.t.iloc[0]; d = pd.concat([dv[dv.t < a5], b5], ignore_index=True)[['t', 'o', 'h', 'l', 'c']]
+        x = s.ctx('GER', d); A = float(np.nanmean((day_ := S.day_range(dv, 5, 140) * 1.09).tail(20)))
+        # a wrong quote in one of the sources: when they differ by more than 0.06 of the day range, the less extreme one counts
+        z = d[d.t >= d.t.iloc[-1] - pd.Timedelta(hours=14)].reset_index().merge(dv, on='t', suffixes=('', '_v'))
+        for i, h, l, c, hv, lv, cv in z[['index', 'h', 'l', 'c', 'h_v', 'l_v', 'c_v']].values:
+            i = int(i)
+            if lv - l > .06 * A: d.loc[i, 'l'] = min(lv, d.o[i], max(c, lv))
+            if h - hv > .06 * A: d.loc[i, 'h'] = max(hv, d.o[i], min(c, hv))
+            if abs(c - cv) > .06 * A: d.loc[i, 'c'] = min(max(c, d.l[i]), d.h[i])
+        x = s.ctx('GER', d); rh = S.day_range(b1, 60, 11); r_ = pd.concat([day_[~day_.index.isin(rh.index)], rh]).sort_index(); r_ = r_.rolling(20, min_periods=12).mean()
+        i = np.searchsorted(r_.index.values.astype('datetime64[ns]'), x.dk) - 1; x.A = np.where(i >= 0, r_.values[np.maximum(i, 0)], np.nan)
+        y = type('F', (), {})(); y.d = pd.concat([dv[dv.t < a1], b1[b1.t < a5], b5], ignore_index=True)[['t', 'o', 'h', 'l', 'c']]
+        if len(x.d) < len(x.all): y.d = y.d.iloc[:-1]
+        y.t = y.d.t.values.astype('datetime64[ns]'); y.n = len(y.d); x.F4 = S.flow4(y)[np.maximum(np.searchsorted(y.t, x.t, side='right') - 1, 0)]; return x
+    def view(s, key, h1=None):
+        if key == 'GER': return s.ger_view()
+        d = s.candles(key, 300); x = s.ctx(key, s.fixed(key, 300, d), h1)
+        try:
+            if s.repair(key, x): x = s.ctx(key, s.fixed(key, 300, d), h1)
+        except Exception as e: s.f.note('Deriv', time.time(), 'тики: ' + repr(e)[:80])
+        return x
     def ctx(s, key, m5, h1=None):
         t = srv([s.now()])[0]; closed = m5.t.iloc[-1] + pd.Timedelta(minutes=5) <= t; x = S.Ctx(m5, h1, closed=closed)
         if key == 'GER' and s.src['GER'] == 'Deriv': x.A = x.A * 1.09                        # the day range without the night is 8-9% smaller
@@ -128,21 +248,21 @@ class GG:
     # ---- one check
     def scan(s, st):
         """-> entries, zones to announce. Every instrument is on its own: a failure of one source does not stop the other"""
-        on = sw(st); E, Pz, dead, err = [], [], {}, []; now = s.now(); k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); hm = k.hour * 60 + k.minute; since = np.datetime64(srv([now - pd.Timedelta(hours=22)])[0].to_datetime64(), 'ns')
+        s.fix = st.setdefault('fix', {}); s.bad = {}; on = sw(st); E, Pz, dead, err = [], [], {}, []; now = s.now(); k = pd.Timestamp(now).tz_localize('UTC').tz_convert('Europe/Kiev'); hm = k.hour * 60 + k.minute; since = np.datetime64(srv([now - pd.Timedelta(hours=22)])[0].to_datetime64(), 'ns')
         if on['ger'] and (540 <= hm <= 1330) or any(o['m'] == 'GER' for o in st.get('open', [])):
             try:
-                x = s.ctx('GER', s.candles('GER', 300))
+                x = s.view('GER')
                 e, today = S.ger(x, since); E += e; Pz += S.ger_prep(x, today); s.info['ger'] = today
             except Exception as e: err.append('GER40: ' + repr(e)[:160])
         if on['day'] or on['ath'] or on['ngt'] or any(o['m'] == 'XAU' for o in st.get('open', [])):
             try:
                 if s.mem.get(('XAU', 3600)) is None or s.info.get('h1') != f'{now:%Y%m%d%H}': s.h1 = s.candles('XAU', 3600); s.info['h1'] = f'{now:%Y%m%d%H}'
-                x = s.ctx('XAU', s.candles('XAU', 300), s.h1)
+                x = s.view('XAU', s.h1)
                 if on['day']: e, K, F = S.day(x, since); E += e; Pz += S.day_prep(x, K, F); s.info['day'] = (K, F)
                 if on['ath']: e, Z, q = S.ath(x, since); E += e; Pz += S.ath_prep(x, Z); s.info['ath'] = q
                 if on['ngt'] and 110 <= hm <= 302:
                     fx = {p: s.candles(p, 300, 9) for p in ('EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF')} if s.info.get('fxt', '') != f'{now:%Y%m%d%H}{now.minute // 30}' else s.info['fx']
-                    s.info['fx'] = fx; s.info['fxt'] = f'{now:%Y%m%d%H}{now.minute // 30}'; m1 = s.candles('XAU', 60); t = srv([now])[0]; m1 = m1[m1.t + pd.Timedelta(minutes=1) <= t].tail(720)
+                    s.info['fx'] = fx; s.info['fxt'] = f'{now:%Y%m%d%H}{now.minute // 30}'; m1 = s.fixed('XAU', 60, s.candles('XAU', 60)); t = srv([now])[0]; m1 = m1[m1.t + pd.Timedelta(minutes=1) <= t].tail(720)
                     LV = {tf: S.levels(x.mix, tf) for tf in ('1h', '4h', '1D')}; E += S.night(x, m1, fx, since, LV); Pz += S.night_prep(x, LV['4h'], fx)
             except Exception as e: err.append('Золото: ' + repr(e)[:160])
         return [e for e in E if on[e['sys']]], [p for p in Pz if on[p['sys']]], err
@@ -150,6 +270,13 @@ class GG:
         """send(text, png, markup, quiet)"""
         S.SPREAD.update(st.get('spread', {})); T0 = time.time(); on = sw(st); E, Pz, err = s.scan(st); now = srv([s.now()])[0]; quiet = bool(st.get('paused')); sent = st.setdefault('sent', []); op = st.setdefault('open', []); pr = st.setdefault('prep', {}); today = f'{ky(now):%Y%m%d}'
         say = (lambda *a, **k: None) if quiet else send
+        alive = {eid_of(e) for e in E}
+        for key, (t0, hold) in s.bad.items():
+            for o in list(op):
+                if o['m'] == key and t0 <= pd.Timestamp(o['t']) <= t0 + pd.Timedelta(minutes=40) and o['id'] not in alive:
+                    op.remove(o); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. Сигнал з'явився через хибне котирування джерела, на ринку такої ціни не було. Якщо ти вже відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
+            for q in [q for q in sent if q.startswith('P' + today) and (q[len(today) + 1] == 'g') == (key == 'GER')]:           # a true touch later must be announced again
+                if q[1:] in pr and q[1:] not in {f"{today}{p['id']}" for p in Pz}: sent.remove(q)
         for o in list(op):                                                     # the open ones: stop or target
             x = s.x.get(o['m'])
             if x is None: continue
@@ -163,7 +290,7 @@ class GG:
                 st['hist'] = (st.get('hist', []) + [dict(sys=o['sys'], t=o['t'], x=str(t), r=r)])[-300:]
                 say(f"{'🛑' if stop else '🏁'} {title(o)} від {o['hm']}: {'стоп, −1R' if stop else f'ціль, +{r}R'}" + ('\nСьогодні вже 2 стопи.' if stop and st['stops'][today] == 2 and on['stop2'] else ''), None, None, False); break
         for e in E:
-            step = 1 if e['sys'] == 'ngt' else 0 if e.get('typ') == 'A' else 5; tc = pd.Timestamp(e['t']) + pd.Timedelta(minutes=step); eid = f"{e['sys']}{e['typ'][:4]}{e['u']}:{pd.Timestamp(e['t']):%Y%m%d%H%M}"
+            step = 1 if e['sys'] == 'ngt' else 0 if e.get('typ') == 'A' else 5; tc = pd.Timestamp(e['t']) + pd.Timedelta(minutes=step); eid = eid_of(e)
             if eid in sent: continue
             if e['sys'] == 'ngt' and any(abs((tc - pd.Timestamp(q)).total_seconds()) < 1800 for q in [st.get('lastn', '2000-01-01')]): continue
             if e['sys'] == 'ath' and any(o['sys'] == 'ath' for o in op): sent.append(eid); continue
@@ -227,7 +354,7 @@ def volume(st, e, s=None, about=''):
 def warn(e, x, s):
     w = ''
     if x.age > 7: w += f"\n⚠️ Котирування відстають на {x.age:.0f} хв, звір ціну в MT5"
-    if e['sys'] == 'ger' and s.src['GER'] == 'Deriv': w += '\n⚠️ Без нічних свічок: звір у MT5, що останній імбаланс 4h угору'
+    if e['sys'] == 'ger' and s.src['GER'] == 'Deriv': w += f"\n⚠️ Звір у MT5: ціна справді була нижче {e['lv']:.0f} (±10) і останній імбаланс 4h угору"
     return w
 def prep_text(p, s, st):
     x = s.x['GER' if p['sys'] == 'ger' else 'XAU']; y = p['sys']; t = f"⏳ {HM(srv([s.now()])[0])} Готуйся: {title(p)}\nЦіна зараз {P(y, x.price)}. {p['what'][0].upper() + p['what'][1:]}\n"
@@ -272,7 +399,8 @@ def ping(s, st, asked=None, rtt=None):
     if m.get('ticks'): a = time.time() - m['ticks'][-1]; t.append(f"Остання перевірка {a:.0f} с тому, тривала {m['dur'][-1]} с (в середньому {np.mean(m['dur']):.1f})")
     for key, nm in (('XAU', 'Золото'), ('GER', 'GER40')):
         try:
-            if s.src[key] == 'Deriv': a, p = s.f.tick(key); t.append(f"{nm}: котирування {p:.2f}, вік {a:.0f} с" if a < 600 else f"{nm}: ринок закритий" if a > 1e8 else f"{nm}: котирування стоять {a / 60:.0f} хв (закрито або збій)")
+            if s.src[key] == 'biquote': t.append(f"{nm}: джерело biquote з нічними свічками, {s.x[key].price:.1f}, остання свічка {'вчасна' if s.x[key].age < 2 else f'відстає на {s.x[key].age:.0f} хв'}, підгонка до MT5 {-(s.off or 0):+.0f} п")
+            elif s.src[key] == 'Deriv': a, p = s.f.tick(key); t.append(f"{nm}: котирування {p:.2f}, вік {a:.0f} с" if a < 600 else f"{nm}: ринок закритий" if a > 1e8 else f"{nm}: котирування стоять {a / 60:.0f} хв (закрито або збій)")
             elif s.x.get(key) is not None: t.append(f"{nm}: джерело {s.src[key]}, остання свічка {'вчасна' if s.x[key].age < 2 else f'відстає на {s.x[key].age:.0f} хв'}")
         except Exception as e: t.append(f"{nm}: джерело не відповідає ({repr(e)[:60]})"); bad.append(nm + ' без даних')
     for k, q in s.f.log.items(): t.append(f"{k}: відповідь {np.median(q['ms']):.0f} мс, збоїв {q['bad']} з {q['ok'] + q['bad']}" + (f" ({q['err']})" if q['bad'] else ''))
@@ -282,7 +410,7 @@ def ping(s, st, asked=None, rtt=None):
 
 def replay(s, days=35):
     """signals of the stored candles with their results (night needs minutes and is not here)"""
-    on = {}; L = [f'Сигнали за {days} днів на цих котируваннях (без нічної):']; since = np.datetime64(srv([s.now() - pd.Timedelta(days=days)])[0].to_datetime64(), 'ns'); x = s.ctx('XAU', s.candles('XAU', 300), s.candles('XAU', 3600)); g = s.ctx('GER', s.candles('GER', 300)); tot = 0
+    on = {}; L = [f'Сигнали за {days} днів на цих котируваннях (без нічної):']; since = np.datetime64(srv([s.now() - pd.Timedelta(days=days)])[0].to_datetime64(), 'ns'); x = s.ctx('XAU', s.candles('XAU', 300), s.candles('XAU', 3600)); g = s.ger_view(); tot = 0
     for e in sorted(S.day(x, since)[0] + S.ath(x, since)[0] + S.ger(g, since)[0], key=lambda q: q['t']):
         q = g if e['sys'] == 'ger' else x; i = int(np.searchsorted(q.t, e['t'])) + 1; u, d = e['u'], e['d']; lo = u * ((q.l if u > 0 else q.h)[i:] - e['E']) <= -d; hi = u * ((q.h if u > 0 else q.l)[i:] - e['E']) >= S.RR[e['sys']] * d
         a = np.argmax(lo) if lo.any() else 10**9; b = np.argmax(hi) if hi.any() else 10**9; r = None if a == b else -1 if a < b else S.RR[e['sys']]; tot += r or 0

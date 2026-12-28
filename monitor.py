@@ -301,7 +301,7 @@ def hello(gg, st):
     try:
         if not gg.x: err = gg.scan(st)[2]
         if gg.x.get('GER') is None and G.sw(st)['ger']:
-            x = gg.ctx('GER', gg.candles('GER', 300)); gg.info['ger'] = G.S.ger(x, x.t[-1] - np.timedelta64(20, 'h'))[1]
+            x = gg.ger_view(); gg.info['ger'] = G.S.ger(x, x.t[-1] - np.timedelta64(20, 'h'))[1]
     except Exception as e: err.append(repr(e)[:200])
     tg_send('✅ Бот запущено, працюю постійно.\n\n' + G.status(gg, st)); tg_send(G.ping(gg, st))
     if err: tg_send('Є проблеми:\n' + '\n'.join(err))
