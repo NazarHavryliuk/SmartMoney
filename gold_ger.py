@@ -148,13 +148,14 @@ class GG:
         return [e for e in E if on[e['sys']]], [p for p in Pz if on[p['sys']]], err
     def check(s, st, send):
         """send(text, png, markup, quiet)"""
-        T0 = time.time(); on = sw(st); E, Pz, err = s.scan(st); now = srv([s.now()])[0]; quiet = bool(st.get('paused')); sent = st.setdefault('sent', []); op = st.setdefault('open', []); pr = st.setdefault('prep', {}); today = f'{ky(now):%Y%m%d}'
+        S.SPREAD.update(st.get('spread', {})); T0 = time.time(); on = sw(st); E, Pz, err = s.scan(st); now = srv([s.now()])[0]; quiet = bool(st.get('paused')); sent = st.setdefault('sent', []); op = st.setdefault('open', []); pr = st.setdefault('prep', {}); today = f'{ky(now):%Y%m%d}'
         say = (lambda *a, **k: None) if quiet else send
         for o in list(op):                                                     # the open ones: stop or target
             x = s.x.get(o['m'])
             if x is None: continue
             d = x.all; w = d[d.t >= pd.Timestamp(o['from'])]
-            for t, h, l in zip(w.t, w.h.values, w.l.values):
+            ask = S.SPREAD[o['m']] if o['u'] < 0 else 0                        # a sale is closed by the ask price
+            for t, h, l in zip(w.t, w.h.values + ask, w.l.values + ask):
                 stop = l <= o['S'] if o['u'] > 0 else h >= o['S']; tg = h >= o['T'] if o['u'] > 0 else l <= o['T']
                 if not (stop or tg): continue
                 op.remove(o); r = -1 if stop else S.RR[o['sys']]
@@ -198,7 +199,7 @@ class GG:
                 if p['sys'] == 'ath' and (now - pd.Timestamp(st.get('lasta', '2000-01-01'))).total_seconds() < 3600: continue      # near the record zones follow one another: one an hour is enough
                 if p['sys'] == 'ath': st['lasta'] = str(now)
                 sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A') else p[q] for q in ('sys', 'u', 'lv', 'A')}
-                say(prep_text(p, s), None if p['E'] is None else picture(p, s.x['GER' if p['sys'] == 'ger' else 'XAU'], True), None, p['sys'] == 'ngt')
+                say(prep_text(p, s, st), None if p['E'] is None else picture(p, s.x['GER' if p['sys'] == 'ger' else 'XAU'], True), None, p['sys'] == 'ngt')
         m = st.setdefault('m', {}); m['ticks'] = (m.get('ticks', []) + [int(time.time())])[-1500:]; m['dur'] = (m.get('dur', []) + [round(time.time() - T0, 1)])[-120:]
         if err: m['err'] = (m.get('err', []) + [f'{ky(now):%d.%m %H:%M} {q}' for q in err])[-30:]
         return err
@@ -206,26 +207,38 @@ class GG:
 # ---------------------------------------------------------------- texts
 def P(sys, x): return f'{x:.1f}' if sys == 'ger' else f'{x:.2f}'
 def title(e): return NAME[e['sys']] + ', ' + ('купівля' if e['u'] > 0 else 'продаж')
-def volume(st, e):
-    r = st.get('risk')
-    if not r: return 'Щоб я рахував об\'єм, напиши один раз: /risk 100000 0.25 (рахунок і % ризику)'
-    usd = r[0] * r[1] / 100
-    return f"Ризик {r[1]:g}% = {usd:.0f}$: " + (f"{usd / (e['d'] * 100):.2f} лота (100 унцій у лоті)" if e['sys'] != 'ger' else f"{usd / e['d']:.2f}$ на пункт")
+COMM = 5.                                       # commission of the account, $ per lot on gold and currencies (none on indices)
+def lots(st, sys, d, s=None):
+    """-> (volume, loss at the stop in $): rounded DOWN, so that the stop with the commission costs no more than /risk (100 $ at first).
+    d = distance to the stop: $ for gold, points for GER40, pips for EURUSD and GBPUSD"""
+    usd = float(st.get('usd', 100)); step = .01
+    if sys == 'ger':                                                         # 1 lot = 1 euro a point, unless /gerlot says otherwise
+        if s is not None and time.time() - st.get('eurt', 0) > 3600:
+            try: a, p = s.f.tick('EURUSD'); st['eur'] = p if p > .5 else st.get('eur', 1.2); st['eurt'] = time.time()
+            except Exception: pass
+        one = d * float(st.get('gerlot', 1)) * float(st.get('eur', 1.2)); step = .1
+    elif sys in ('EURUSD', 'GBPUSD'): one = d * 10 + COMM
+    else: one = d * 100 + COMM
+    v = int(usd / one / step + 1e-9) * step; return round(v, 2), v * one
+def volume(st, e, s=None, about=''):
+    v, loss = lots(st, e['sys'], e['d'], s); usd = float(st.get('usd', 100))
+    if v <= 0: return f"📦 Лот: навіть найменший обсяг дасть більше {usd:.0f}$ збитку, пропусти"
+    return f"📦 Лот: {about}{v:.1f}" + f" (на стопі −{loss:.0f}$)" if e['sys'] == 'ger' else f"📦 Лот: {about}{v:.2f} (на стопі −{loss:.0f}$)"
 def warn(e, x, s):
     w = ''
     if x.age > 7: w += f"\n⚠️ Котирування відстають на {x.age:.0f} хв, звір ціну в MT5"
     if e['sys'] == 'ger' and s.src['GER'] == 'Deriv': w += '\n⚠️ Без нічних свічок: звір у MT5, що останній імбаланс 4h угору'
     return w
-def prep_text(p, s):
+def prep_text(p, s, st):
     x = s.x['GER' if p['sys'] == 'ger' else 'XAU']; y = p['sys']; t = f"⏳ {HM(srv([s.now()])[0])} Готуйся: {title(p)}\nЦіна зараз {P(y, x.price)}. {p['what'][0].upper() + p['what'][1:]}\n"
-    if p['E'] is not None: u, d = p['u'], p['d']; t += f"Орієнтовно вхід {P(y, p['E'])}, стоп {P(y, p['E'] - u * d)}, ціль {P(y, p['E'] + u * S.RR[y] * d)}, 1 до {S.RR[y]}\n"
+    if p['E'] is not None: u, d = p['u'], p['d']; t += f"Орієнтовно вхід {P(y, p['E'])}, стоп {P(y, p['E'] - u * d)}, ціль {P(y, p['E'] + u * S.RR[y] * d)}, 1 до {S.RR[y]}\n{volume(st, p, s, '≈ ')}\n"
     return t + f"{p['how']}\nШанс угоди {'до ' if p['sys'] == 'ger' and s.src['GER'] == 'Deriv' else ''}{p['ch']}, {p['lead']}" + warn(p, x, s)
 def entry_text(e, x, late, skip, st, s):
     y, u = e['sys'], e['u']; lim = (e['T'] + u * 0 + MINRR[y] * e['S']) / (1 + MINRR[y]); past = u * (x.price - lim) > 0
     t = f"{'⏭ Пропусти' if skip else '🟢 Вхід' if u > 0 else '🔴 Вхід'}: {title(e)} за {P(y, e['E'])}\n" + (f'Причина: {skip}\n' if skip else '')
-    t += f"Стоп {P(y, e['S'])} ({e['d']:.1f} {'п' if y == 'ger' else '$'}), ціль {P(y, e['T'])}, 1 до {S.RR[y]}\n{e['why'][0].upper() + e['why'][1:]}\nЦіна зараз {P(y, x.price)}. " + ('Уже пізно, не брати' if past else f"Брати, поки не {'вище' if u > 0 else 'нижче'} {P(y, lim)}")
+    t += f"Стоп {P(y, e['S'])} ({e['d']:.1f} {'п' if y == 'ger' else '$'}), ціль {P(y, e['T'])}, 1 до {S.RR[y]}\nСпред {S.SPREAD[e['m']]:g} враховано\n{e['why'][0].upper() + e['why'][1:]}\nЦіна зараз {P(y, x.price)}. " + ('Уже пізно, не брати' if past else f"Брати, поки не {'вище' if u > 0 else 'нижче'} {P(y, lim)}")
     if late > 2: t += f'\nСигнал був {late:.0f} хв тому'
-    return t + ('' if skip else '\n' + volume(st, e)) + warn(e, x, s)
+    return t + ('' if skip else '\n' + volume(st, e, s)) + warn(e, x, s)
 
 def status(s, st):
     out = []; x = s.x.get('XAU')

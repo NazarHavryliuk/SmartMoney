@@ -6,6 +6,7 @@ import mtf_engine as M
 
 TS = lambda v: np.datetime64(pd.Timestamp(v).to_datetime64(), 'ns')
 ATH0 = 5597.0                                    # record high of gold known when this file was written; a higher price in the data replaces it
+SPREAD = dict(XAU=.65, GER=2.5)                   # the spread of the account; changed with /spread. Candles are bid prices, a purchase pays the spread
 RR = dict(day=3, ath=5, ngt=8, ger=3)
 MIN5 = np.timedelta64(5, 'm'); H = np.timedelta64(1, 'h')
 
@@ -87,7 +88,7 @@ def day(x, since):
         if K[j][1] != u or not .1 < hr <= 24 or not in_day_window(x.mk[i]) or not x.vr[i] < 1 or not np.isfinite(x.A[i]): continue
         if i - last <= 6: last = i; continue                                 # a repeated break within 30 minutes is the same signal
         last = i
-        out.append(dict(sys='day', far=u * (x.c[i - 1] - c3[i - 1]) / x.A[i] >= 1.5, day=x.dk[i], typ='C', t=x.t[i], u=u, E=x.c[i], d=.2 * x.A[i], A=x.A[i], lv=U[i] if u > 0 else D[i], lt=x.dk[i], why=f"пробито межу Азії 02–10 після взяття денного фрактала"))
+        out.append(dict(sys='day', far=u * (x.c[i - 1] - c3[i - 1]) / x.A[i] >= 1.5, day=x.dk[i], typ='C', t=x.t[i], u=u, E=x.c[i] + (SPREAD['XAU'] if u > 0 else 0), d=.2 * x.A[i], A=x.A[i], lv=U[i] if u > 0 else D[i], lt=x.dk[i], why=f"пробито межу Азії 02–10 після взяття денного фрактала"))
     out.sort(key=lambda q: q['t']); cnt = {}; keep = []                 # at most three a day; a signal dropped by the 3-day-move filter also takes a place
     for e in out:
         cnt[e['day']] = cnt.get(e['day'], 0) + 1
@@ -156,7 +157,7 @@ def ger(x, since):
                     if j >= 0 and z.b.values[j] > sw - 72 and c[y] > -z.bot.values[j]: hit.append(key)
                 if 'disp' not in done and c[y] > fh[y - 1] > c[y - 1] and c[y] - o[y] > 1.5 * body[y]: hit.append('disp')
             for key in hit:
-                done.add(key); E = c[y] + 2.5; S = ext - .02 * A; r = E - S
+                done.add(key); E = c[y] + SPREAD['GER']; S = ext - .02 * A; r = E - S
                 if got or not 600 <= x.mk[y] <= 780 or x.news[y] or not .04 * A <= r <= .6 * A or F4[y] <= 0: continue
                 got = True; st['hit'] = True
                 out.append(dict(sys='ger', typ=key, t=x.t[y], u=1, E=E, d=r, A=A, lv=L, lt=Lt, why='знято мінімум 09–10, ' + dict(inv5='5m закрилась вище імбалансу падіння', inv15='15m закрилась вище імбалансу падіння', disp='сильна свічка 5m вгору')[key]))
@@ -190,7 +191,7 @@ def ath(x, since):
             if not (inv or sh): continue
             if x.news[y] or not .04 * A[y] <= c[y] + .33 - ext + .02 * A[y] <= .5 * A[y]: return
             if not near[y] or (c[y] - op[y]) / A[y] <= .25: return
-            E = c[y] + .3; d = max(E - (l[max(0, y - 3):y + 1].min() - .01 * A[y]), .05 * A[y])
+            E = c[y] + SPREAD['XAU']; d = max(E - (l[max(0, y - 3):y + 1].min() - .01 * A[y]), .05 * A[y])
             if d <= .5 * A[y]: out.append(dict(sys='ath', typ=src, t=x.t[y], u=1, E=E, d=d, A=A[y], lv=l[k0], lt=x.t[k0], why=f'ціна біля історичного максимуму, {src}, потім 5m розвернулась вгору'))
             return
         if y == n - 1 and y < k0 + 23 and near[y] and (c[y] - op[y]) / A[y] > .2: Z.append((k0, src, ext, A[y]))
@@ -256,7 +257,7 @@ def choch(h, l, c, k, s, L, W):
                 break
     return -1, e
 
-def night(x, m1, fx, since, LV=None, spread=.3):
+def night(x, m1, fx, since, LV=None):
     """m1: 1m candles of the last hours (server clock), closed. -> entries"""
     if len(m1) < 100: return []
     d = m1.reset_index(drop=True); t = d.t.values.astype('datetime64[ns]'); o, h, l, c = [d[q].values.astype(float) for q in 'ohlc']; mk, dk = clock(d, 1); n = len(d); K = []; t1 = t[0]
@@ -291,7 +292,7 @@ def night(x, m1, fx, since, LV=None, spread=.3):
         q, ex = choch(h, l, c, k, s, L, W)
         if q < 0 or not 120 <= mk[q] <= 300 or t[q] < since: continue
         u = -s; i = int(np.searchsorted(x.t, t[q] + np.timedelta64(1, 'm') - MIN5, side='right')) - 1; Aq = x.A[i]
-        E = c[q] + (spread if u > 0 else 0); S = ex - u * .01 * Aq; r = u * (E - S)
+        sp = SPREAD['XAU']; S = ex - u * .01 * Aq; E = c[q] + (sp if u > 0 else 0); S1 = S + (sp if u < 0 else 0); r = u * (E - S1)      # a sale is closed by the ask price: its stop stands a spread further
         if not .015 * Aq < u * (c[q] - S) < .15 * Aq or not u * (c[q] - o[q]) / max(med[q], 1e-9) <= 1.5: continue
         cd, wk = night_cond(x, i, c[q], u, LV['4h'], fx, t[q])
         if not wk or sum(cd.values()) < 3: continue

@@ -134,7 +134,7 @@ def idea_line(pair, L):
     if i['rf'] is None: return f"Ідея відкрита до {HM(i['until'])}: глибокого фрактала 5m для входу ще немає"
     return f"Чекаю закриття 5m {'вище' if d > 0 else 'нижче'} {P5(i['rf'])} до {HM(i['until'])} → {'LONG' if d > 0 else 'SHORT'}"
 
-def events(pair, D, tr, sent):
+def events(pair, D, tr, sent, st={}):
     """-> [(id, text)] of what happened on the last candles and has not been announced yet"""
     T = D['T']; L = D['live']; now = L['t']; fresh = now - pd.Timedelta(minutes=FRESH); out = []
     # a level is swept: an idea is open (with the 1h and the 4h trend, no red news, and an entry window within its 90 minutes)
@@ -151,7 +151,7 @@ def events(pair, D, tr, sent):
         if x['te'] > fresh and eid not in sent:
             lim = (x['tp'] + 2 * x['sl']) / 3                                     # beyond this price the target is closer than 2 stops
             out.append((eid, f"{'🟢' if d > 0 else '🔴'} {pair} ВХІД {'LONG' if d > 0 else 'SHORT'} {P5(x['pe'])} о {HM(x['te'])}\nСтоп {P5(x['sl'])} ({x['risk_pips']:.1f} п) · Ціль {P5(x['tp'])} · RR {x['rr']:.1f}\n"
-                             f"Брати, поки ціна не {'вище' if d > 0 else 'нижче'} {P5(lim)} (далі RR менше 2)\nЗакрити до 22:00"))
+                             f"Брати, поки ціна не {'вище' if d > 0 else 'нижче'} {P5(lim)} (далі RR менше 2)\n{G.volume(st, dict(sys=pair, d=x['risk_pips']))}\nЗакрити до 22:00"))
         xid = f"{pair}:X:{x['te']:%Y%m%d%H%M}"
         if eid in sent and xid not in sent and x['how'] in ('stop', 'target', 'eod') and x['tx'] > fresh:
             out.append((xid, f"{'🛑' if x['how'] == 'stop' else '🏁' if x['how'] == 'target' else '⏰'} {pair}: угода від {HM(x['te'])} закрита за правилами: {'стоп' if x['how'] == 'stop' else 'ціль' if x['how'] == 'target' else 'час 22:00'}, результат {x['r']:+.2f}R"))
@@ -168,12 +168,12 @@ def brief_text(pair, D):
 
 # ---------------------------------------------------------------- telegram, state
 KEYS = [['🥇 Золото і GER40', '📈 EURUSD', '📈 GBPUSD'], ['⚙️ Стратегії', '🏓 Пінг', '❓ Довідка'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл']]
-COMMANDS = [('strategies', 'Увімкнути або вимкнути стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Стан золота і GER40'), ('risk', 'Рахунок і % ризику: /risk 100000 0.25'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
+COMMANDS = [('strategies', 'Увімкнути або вимкнути стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Стан золота і GER40'), ('risk', 'Скільки $ втрачати на стопі: /risk 100'), ('gerlot', 'Євро за пункт в 1 лоті GER40: /gerlot 1'), ('spread', 'Спред золота і GER40: /spread 0.65 2.5'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
             ('resume', 'Увімкнути повідомлення'), ('sweeps', 'Повідомлення «знято рівень»: увімкнути або вимкнути'), ('help', 'Що вміє бот')]
 HELP = ('Я тільки попереджаю, угод сам не відкриваю. Стежу в будні з 02:00 до 22:10 за Києвом.\n\n'
         '⏳ Готуйся: ціна біля місця, де може бути вхід. Рівні ще приблизні.\n🟢🔴 Вхід: точна ціна, стоп, ціль і межа, далі якої вже пізно.\n✖️ Відбій: зона більше не працює.\n🏁🛑 Чим закінчилось.\n\n'
         'Кожен «Вхід» я вважаю взятим, бо одночасно можна не більше 2 угод. Не взяв: натисни «Не брав цю угоду» під ним.\n\n'
-        '⚙️ Стратегії: вимикачі\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Золото і GER40: рівні зараз\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100000 0.25: рахунок і % ризику, щоб я рахував об\'єм\n\n'
+        '⚙️ Стратегії: вимикачі\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Золото і GER40: рівні зараз\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100: скільки $ втрачати на стопі, з цього я рахую лоти\n/gerlot 1: скільки євро за пункт в 1 лоті GER40\n/spread 0.65 2.5: спред золота і GER40\n\n'
         'Вночі і на вихідних сигналів немає, але на кнопки я відповідаю завжди.')
 
 def tg_call(method, data=None, files=None, timeout=40):
@@ -222,7 +222,7 @@ def check(frames, st, send, want_brief=None):
     for pair, m5 in frames.items():
         D, tr = analyze(pair, m5); res[pair] = (D, tr); L = D['live']
         if L is None: continue
-        for eid, txt in events(pair, D, tr, set(st['sent'])):
+        for eid, txt in events(pair, D, tr, set(st['sent']), st):
             if not quiet and not (':S:' in eid and st.get('sweeps', True) is False): send(txt, pair, D, tr, m5)
             st['sent'].append(eid)
     live = [(p, res[p]) for p in res if res[p][0]['live'] is not None]
@@ -248,10 +248,14 @@ def command(text, st, cache, send=send_with_chart, asked=None):
         a = time.time(); ok = tg_call('getMe'); send(G.ping(gg, st, asked, (time.time() - a) * 1000 if ok else None) if gg else 'Ще запускаюсь, спробуй за хвилину.')
     elif 'стратегії' in t or t.startswith('/strategies'): p = G.panel(st); tg_send(p['text'], None, p['markup'])
     elif 'золото' in t or t.startswith('/gold'): send(G.status(gg, st) if gg and gg.x else 'Даних ще немає: перша перевірка ринку буде за хвилину.')
-    elif t.startswith('/risk'):
+    elif t.startswith('/risk') or t.startswith('/gerlot'):
+        k = 'usd' if t.startswith('/risk') else 'gerlot'
+        try: q = float(t.split()[1].replace(',', '.').strip('$')); assert 0 < q <= (5000 if k == 'usd' else 100); st[k] = q; send(f'Записав: стоп не більше {q:g}$ на угоду.' if k == 'usd' else f'Записав: 1 лот GER40 = {q:g}€ за пункт.')
+        except Exception: send(f"Зараз стоп не більше {st.get('usd', 100):g}$. Щоб змінити, напиши так: /risk 100" if k == 'usd' else f"Зараз 1 лот GER40 = {st.get('gerlot', 1):g}€ за пункт. Щоб змінити, напиши так: /gerlot 1")
+    elif t.startswith('/spread'):
         try:
-            q = [float(z.replace(',', '.')) for z in t.split()[1:3]]; assert q[0] > 0 and 0 < q[1] <= 5; st['risk'] = q; send(f'Записав: рахунок {q[0]:.0f}$, ризик {q[1]:g}% = {q[0] * q[1] / 100:.0f}$ на угоду.')
-        except Exception: send('Напиши так: /risk 100000 0.25')
+            q = [float(z.replace(',', '.')) for z in t.split()[1:3]]; assert 0 <= q[0] < 5 and 0 <= q[1] < 30; st['spread'] = dict(XAU=q[0], GER=q[1]); G.S.SPREAD.update(st['spread']); send(f'Записав спред: золото {q[0]:g}$, GER40 {q[1]:g} п.')
+        except Exception: send(f"Зараз золото {G.S.SPREAD['XAU']:g}$, GER40 {G.S.SPREAD['GER']:g} п. Щоб змінити, напиши так: /spread 0.65 2.5")
     elif 'eurusd' in t: state_of(['EURUSD'])
     elif 'gbpusd' in t: state_of(['GBPUSD'])
     elif 'стан' in t or t.startswith('/status') or t.startswith('/start'): state_of(list(res))
