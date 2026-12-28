@@ -27,6 +27,9 @@ jobs:
       TG_TOKEN: ${{ secrets.TG_TOKEN }}
       TG_CHAT: ${{ secrets.TG_CHAT }}
       OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      TG2_PASS: ${{ secrets.TG2_PASS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
