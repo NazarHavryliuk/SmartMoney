@@ -199,23 +199,32 @@ def call_panel(st):
     row = lambda k, v, cur: [dict(text=('🔘 ' if cur else '⚪️ ') + v, callback_data='cl:' + k)]
     kb = [row(k, v, m == k) for k, v in CALL_MODES.items()] + [[dict(text=f"{'🔔' if call_on(st, k) else '🔕'} {G.NAME[k]}", callback_data='cs:' + k)] for k in G.SYS + CALL_OFF] + [[dict(text='📞 Тест: подзвони зараз', callback_data='cl:test')]]
     return t, dict(inline_keyboard=kb)
+WAITS = (15, 20, 30, 40, 50, 60, 60)                                           # seconds between tries while the free service is overloaded: about 7 minutes in all
+def call_once(user, text):
+    """-> (state, answer): ok = the call was made, busy = the service skipped it (so a new try is not a second call), bad = another failure"""
+    import requests, re
+    q = dict(user='@' + user, text=text[:250], lang='en-GB-Standard-B', rpt=1, cc='no')
+    try:
+        try: r = requests.get('https://api.callmebot.com/start.php', params=q, timeout=(15, 150))
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError): r = requests.get('http://api.callmebot.com/start.php', params=q, timeout=(15, 150))      # nothing was sent yet: not a second call
+    except requests.exceptions.ReadTimeout: return 'ok', 'запит прийнято, відповіді не було'
+    except Exception as e: return 'bad', type(e).__name__
+    ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style).*?</\1>', ' ', r.text))).strip(); ans = ans if len(ans) < 700 else '…' + ans[-700:]
+    if re.search(r'flood|too many users|call was skipped', ans, re.I): return 'busy', ans
+    return ('bad' if r.status_code >= 400 or re.search(r'\berror\b|not authori|not allowed|invalid|disabled|denied', ans, re.I) else 'ok'), ans
 def call_now(user, text, test=False):
-    """one request = one call. The service answers when the call is over, so it waits in a thread and does not hold the checks"""
+    """one call. The service answers when the call is over, so it waits in a thread and does not hold the checks"""
     import threading
     def go():
-        import requests, re
-        q = dict(user='@' + user, text=text[:250], lang='en-GB-Standard-B', rpt=1, cc='no'); bad = ''; ans = ''
-        try:
-            try: r = requests.get('https://api.callmebot.com/start.php', params=q, timeout=(15, 150))
-            except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError): r = requests.get('http://api.callmebot.com/start.php', params=q, timeout=(15, 150))      # nothing was sent yet: not a second call
-            ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style).*?</\1>', ' ', r.text))).strip()
-            ans = ans if len(ans) < 700 else '…' + ans[-700:]                    # the outcome stands at the end of the answer
-            if r.status_code >= 400 or re.search(r'\berror\b|not authori|not allowed|invalid|disabled|denied', ans, re.I): bad = f'{r.status_code} {ans}'
-        except requests.exceptions.ReadTimeout: ans = 'запит прийнято, відповіді не було'
-        except Exception as e: bad = type(e).__name__
-        print('call:', 'failed' if bad else 'ok')
-        if bad: tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + bad[:800])
-        elif test: tg_send('📞 Запит на дзвінок відправлено. Відповідь сервісу: ' + (ans or 'порожня') + '\nНе задзвонило: перевір /start у @CallMeBot_txtbot і Telegram → Конфіденційність → Дзвінки.')
+        n = 1; k, ans = call_once(user, text)
+        if k == 'busy' and test: tg_send('📞 Сервіс перевантажений. Пробую далі, до 7 хвилин.')
+        for w in WAITS:
+            if k != 'busy': break
+            time.sleep(w); n += 1; k, ans = call_once(user, text)
+        print('call:', k, 'tries', n)
+        if k == 'busy': tg_send(f'📞 Не додзвонився: сервіс перевантажений, спроб {n}.')
+        elif k == 'bad': tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + ans)
+        elif test: tg_send(f'📞 Подзвонив, спроба {n}. Відповідь сервісу: ' + (ans or 'порожня') + '\nНе задзвонило: Telegram → Конфіденційність → Дзвінки → «Усі».')
     th = threading.Thread(target=go); th.start(); return th
 SAY = dict(day='Gold, day', ath='Gold, record high', ngt='Gold, night', ger='DAX', wkg='Gold, strong week', wkc='Crypto, strong week', ncr='Crypto, night', eur='Euro dollar', EURUSD='Euro dollar', GBPUSD='Pound dollar')      # the voice is English: it is the voice named in the documentation of the service
 def ring(st, key, text, now=None):
