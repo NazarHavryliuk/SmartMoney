@@ -204,24 +204,26 @@ def call_now(user, text, test=False):
     import threading
     def go():
         import requests, re
-        q = dict(user='@' + user, text=text[:250], lang='uk-UA-Standard-A', rpt=1, cc='no'); bad = ''; ans = ''
+        q = dict(user='@' + user, text=text[:250], lang='en-GB-Standard-B', rpt=1, cc='no'); bad = ''; ans = ''
         try:
             try: r = requests.get('https://api.callmebot.com/start.php', params=q, timeout=(15, 150))
             except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError): r = requests.get('http://api.callmebot.com/start.php', params=q, timeout=(15, 150))      # nothing was sent yet: not a second call
-            ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', r.text)).strip()
+            ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style).*?</\1>', ' ', r.text))).strip()
+            ans = ans if len(ans) < 700 else '…' + ans[-700:]                    # the outcome stands at the end of the answer
             if r.status_code >= 400 or re.search(r'\berror\b|not authori|not allowed|invalid|disabled|denied', ans, re.I): bad = f'{r.status_code} {ans}'
         except requests.exceptions.ReadTimeout: ans = 'запит прийнято, відповіді не було'
         except Exception as e: bad = type(e).__name__
         print('call:', 'failed' if bad else 'ok')
-        if bad: tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + bad[:300])
-        elif test: tg_send('📞 Запит на дзвінок відправлено. Відповідь сервісу: ' + (ans[:300] or 'порожня') + '\nНе задзвонило: перевір /start у @CallMeBot_txtbot і Telegram → Конфіденційність → Дзвінки.')
+        if bad: tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + bad[:800])
+        elif test: tg_send('📞 Запит на дзвінок відправлено. Відповідь сервісу: ' + (ans or 'порожня') + '\nНе задзвонило: перевір /start у @CallMeBot_txtbot і Telegram → Конфіденційність → Дзвінки.')
     th = threading.Thread(target=go); th.start(); return th
+SAY = dict(day='Gold, day', ath='Gold, record high', ngt='Gold, night', ger='DAX', wkg='Gold, strong week', wkc='Crypto, strong week', ncr='Crypto, night', eur='Euro dollar', EURUSD='Euro dollar', GBPUSD='Pound dollar')      # the voice is English: it is the voice named in the documentation of the service
 def ring(st, key, text, now=None):
     """called once for every new 'Вхід' that may be taken"""
     m = st.get('call', 'off'); h = pd.Timestamp(now or now_utc()).tz_localize('UTC').tz_convert('Europe/Kiev').hour
     if m == 'off' or m == 'night' and 9 <= h < 22 or not call_on(st, key) or st.get('paused'): return None
     if not st.get('tguser'): tg_send('📞 Не можу подзвонити: натисни «📞 Дзвінок», там написано, чого бракує.'); return None
-    return call_now(st['tguser'], text)
+    return call_now(st['tguser'], f"Trade signal. {SAY.get(key, key)}. Open Telegram.")
 
 def tg_send(text, png=None, markup=None, quiet=False):
     """a message to the owner's chat, with the chart when there is one; the buttons stay under the input field"""
@@ -325,7 +327,7 @@ def poll_commands(st, cache, wait=0):
                 if k == 'sw' and v in G.DEFAULT: G.toggle(st, v); note = G.NAME[v] + (': увімкнено' if G.sw(st)[v] else ': вимкнено'); tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(G.panel(st)['markup'])))
                 elif k in ('cl', 'cs'):
                     if v == 'test':
-                        if st.get('tguser'): call_now(st['tguser'], 'Це тестовий дзвінок. Все працює.', True); note = 'Дзвоню, зачекай до хвилини'
+                        if st.get('tguser'): call_now(st['tguser'], 'This is a test call from your trading bot.', True); note = 'Дзвоню, зачекай до хвилини'
                         else: note = 'Спершу зроби username у Telegram'
                     elif k == 'cl' and v in CALL_MODES: st['call'] = v; note = CALL_MODES[v]
                     elif k == 'cs' and v in G.NAME: st.setdefault('callsw', {})[v] = not call_on(st, v); note = G.NAME[v] + (': дзвоню' if call_on(st, v) else ': без дзвінка')
