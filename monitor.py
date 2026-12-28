@@ -167,13 +167,13 @@ def brief_text(pair, D):
     return txt
 
 # ---------------------------------------------------------------- telegram, state
-KEYS = [['📡 Активні стратегії', '⚙️ Вимикачі'], ['🥇 Рівні зараз', '📈 EURUSD', '📈 GBPUSD'], ['🏓 Пінг', '❓ Довідка'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл']]
-COMMANDS = [('active', 'Які стратегії працюють, які сплять і скільки чекати'), ('strategies', 'Увімкнути або вимкнути стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Рівні золота, GER40, BTC і ETH'), ('risk', 'Скільки $ втрачати на стопі: /risk 100'), ('gerlot', 'Євро за пункт в 1 лоті GER40: /gerlot 1'), ('coinlot', 'Монет в 1 лоті BTC і ETH: /coinlot 1 1'), ('spread', 'Спред золота, GER40, BTC, ETH: /spread 0.65 2.5 20 1'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
+KEYS = [['📡 Активні стратегії', '⚙️ Вимикачі'], ['🥇 Рівні зараз', '📈 EURUSD', '📈 GBPUSD'], ['📞 Дзвінок', '🏓 Пінг', '❓ Довідка'], ['🔕 Пауза', '🔔 Увімкнути', '🎯 Зняття вкл/викл']]
+COMMANDS = [('active', 'Які стратегії працюють, які сплять і скільки чекати'), ('strategies', 'Увімкнути або вимкнути стратегії'), ('call', 'Дзвінок на сигнал про вхід: коли і на які стратегії'), ('ping', 'Чи все працює і чи не відстає'), ('gold', 'Рівні золота, GER40, BTC і ETH'), ('risk', 'Скільки $ втрачати на стопі: /risk 100'), ('gerlot', 'Євро за пункт в 1 лоті GER40: /gerlot 1'), ('coinlot', 'Монет в 1 лоті BTC і ETH: /coinlot 1 1'), ('spread', 'Спред золота, GER40, BTC, ETH: /spread 0.65 2.5 20 1 0.3'), ('status', 'Стан обох пар з графіками'), ('eurusd', 'Графік і стан EURUSD'), ('gbpusd', 'Графік і стан GBPUSD'), ('pause', 'Вимкнути повідомлення'),
             ('resume', 'Увімкнути повідомлення'), ('sweeps', 'Повідомлення «знято рівень»: увімкнути або вимкнути'), ('help', 'Що вміє бот')]
 HELP = ('Я тільки попереджаю, угод сам не відкриваю. Стежу в будні з 02:00 до 22:10 за Києвом.\n\n'
         '⏳ Готуйся: ціна біля місця, де може бути вхід. Рівні ще приблизні.\n🟢🔴 Вхід: точна ціна, стоп, ціль і межа, далі якої вже пізно.\n✖️ Відбій: зона більше не працює.\n🏁🛑 Чим закінчилось.\n\n'
-        'Кожен «Вхід» я вважаю взятим. Не взяв: натисни «Не брав цю угоду» під ним. Чотири короткі стратегії (золото і GER40) ділять 2 місця; сильний тиждень і нічна крипта мають власні місця.\n\n'
-        '📡 Активні стратегії: що працює, що спить, скільки чекати і за скільки прийде попередження\n⚙️ Вимикачі: увімкнути або вимкнути стратегію\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Рівні зараз: золото, GER40, BTC, ETH\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100: скільки $ втрачати на стопі, з цього я рахую лоти\n/gerlot 1: скільки євро за пункт в 1 лоті GER40\n/coinlot 1 1: скільки монет в 1 лоті BTC і ETH\n/spread 0.65 2.5 20 1: спред золота, GER40, BTC, ETH\n\n'
+        'Кожен «Вхід» я вважаю взятим. Не взяв: натисни «Не брав цю угоду» під ним. Чотири короткі стратегії (золото і GER40) ділять 2 місця; сильний тиждень, нічна крипта і євро мають власні місця.\n\n'
+        '📡 Активні стратегії: що працює, що спить, скільки чекати і за скільки прийде попередження\n⚙️ Вимикачі: увімкнути або вимкнути стратегію\n📞 Дзвінок: один дзвінок у Telegram на сигнал «Вхід», коли дзвонити і на які стратегії\n🏓 Пінг: затримка, вік котирувань, паузи, помилки\n🥇 Рівні зараз: золото, GER40, BTC, ETH\n📈 EURUSD / GBPUSD: графік пари\n🎯 Зняття вкл/викл: лише для EURUSD і GBPUSD\n/risk 100: скільки $ втрачати на стопі, з цього я рахую лоти\n/gerlot 1: скільки євро за пункт в 1 лоті GER40\n/coinlot 1 1: скільки монет в 1 лоті BTC і ETH\n/spread 0.65 2.5 20 1: спред золота, GER40, BTC, ETH\n\n'
         'Після 22:10 і на вихідних нових сигналів немає, але відкриту крипту я веду далі і на кнопки відповідаю завжди.')
 
 def tg_call(method, data=None, files=None, timeout=40):
@@ -186,6 +186,42 @@ def tg_call(method, data=None, files=None, timeout=40):
         return j
     except Exception as e:
         print('telegram', method, 'failed:', repr(e)[:200]); return None
+
+# ---------------------------------------------------------------- a phone call
+# Telegram bots cannot call. The free service CallMeBot (callmebot.com, not a part of Telegram) calls the owner's Telegram; it gets his @username and the name of the signal, nothing else
+CALL_MODES = dict(off='Вимкнено', night='Лише вночі 22:00–09:00', all='Завжди')
+CALL_OFF = ('EURUSD', 'GBPUSD')                                                # no calls on the old pairs unless switched on
+def call_on(st, k): return bool(st.get('callsw', {}).get(k, k not in CALL_OFF))
+def call_panel(st):
+    m = st.get('call', 'off'); u = st.get('tguser')
+    t = '📞 Один дзвінок у Telegram, коли приходить «Вхід». Скинь його або зачекай, другого не буде.\n\n' + (f'Дзвоню на @{u}.\n' if u else 'Спершу зроби собі username у Telegram (Налаштування → Ім\'я користувача) і натисни «📞 Дзвінок» ще раз.\n')
+    t += 'Перед першим разом напиши /start боту @CallMeBot_txtbot, інакше він не має права дзвонити. Потім натисни «Тест».'
+    row = lambda k, v, cur: [dict(text=('🔘 ' if cur else '⚪️ ') + v, callback_data='cl:' + k)]
+    kb = [row(k, v, m == k) for k, v in CALL_MODES.items()] + [[dict(text=f"{'🔔' if call_on(st, k) else '🔕'} {G.NAME[k]}", callback_data='cs:' + k)] for k in G.SYS + CALL_OFF] + [[dict(text='📞 Тест: подзвони зараз', callback_data='cl:test')]]
+    return t, dict(inline_keyboard=kb)
+def call_now(user, text, test=False):
+    """one request = one call. The service answers when the call is over, so it waits in a thread and does not hold the checks"""
+    import threading
+    def go():
+        import requests, re
+        q = dict(user='@' + user, text=text[:250], lang='uk-UA-Standard-A', rpt=1, cc='no'); bad = ''; ans = ''
+        try:
+            try: r = requests.get('https://api.callmebot.com/start.php', params=q, timeout=(15, 150))
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError): r = requests.get('http://api.callmebot.com/start.php', params=q, timeout=(15, 150))      # nothing was sent yet: not a second call
+            ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', r.text)).strip()
+            if r.status_code >= 400 or re.search(r'\berror\b|not authori|not allowed|invalid|disabled|denied', ans, re.I): bad = f'{r.status_code} {ans}'
+        except requests.exceptions.ReadTimeout: ans = 'запит прийнято, відповіді не було'
+        except Exception as e: bad = type(e).__name__
+        print('call:', 'failed' if bad else 'ok')
+        if bad: tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + bad[:300])
+        elif test: tg_send('📞 Запит на дзвінок відправлено. Відповідь сервісу: ' + (ans[:300] or 'порожня') + '\nНе задзвонило: перевір /start у @CallMeBot_txtbot і Telegram → Конфіденційність → Дзвінки.')
+    th = threading.Thread(target=go); th.start(); return th
+def ring(st, key, text, now=None):
+    """called once for every new 'Вхід' that may be taken"""
+    m = st.get('call', 'off'); h = pd.Timestamp(now or now_utc()).tz_localize('UTC').tz_convert('Europe/Kiev').hour
+    if m == 'off' or m == 'night' and 9 <= h < 22 or not call_on(st, key) or st.get('paused'): return None
+    if not st.get('tguser'): tg_send('📞 Не можу подзвонити: натисни «📞 Дзвінок», там написано, чого бракує.'); return None
+    return call_now(st['tguser'], text)
 
 def tg_send(text, png=None, markup=None, quiet=False):
     """a message to the owner's chat, with the chart when there is one; the buttons stay under the input field"""
@@ -225,6 +261,7 @@ def check(frames, st, send, want_brief=None):
         for eid, txt in events(pair, D, tr, set(st['sent']), st):
             if not quiet and not (':S:' in eid and st.get('sweeps', True) is False): send(txt, pair, D, tr, m5)
             st['sent'].append(eid)
+            if ':E:' in eid and not quiet: ring(st, pair, f'Сигнал на вхід. {pair}')
     live = [(p, res[p]) for p in res if res[p][0]['live'] is not None]
     if live:
         kn = kyiv(live[0][1][0]['live']['t']); day = kn.strftime('%Y-%m-%d')
@@ -235,7 +272,7 @@ def check(frames, st, send, want_brief=None):
             if want_brief is None: st['brief'] = day
     return res
 
-SPR = lambda: f"золото {G.S.SPREAD['XAU']:g}$, GER40 {G.S.SPREAD['GER']:g} п, BTC {G.S.SPREAD['BTC']:g}$, ETH {G.S.SPREAD['ETH']:g}$"
+SPR = lambda: f"золото {G.S.SPREAD['XAU']:g}$, GER40 {G.S.SPREAD['GER']:g} п, BTC {G.S.SPREAD['BTC']:g}$, ETH {G.S.SPREAD['ETH']:g}$, EURUSD {G.S.SPREAD['EUR'] * 1e4:g} п"
 def command(text, st, cache, send=send_with_chart, asked=None):
     """one message from the owner: a button or a /command. cache = dict(frames, res) of the last check"""
     t = text.strip().lower(); res = (cache or {}).get('res') or {}; frames = (cache or {}).get('frames') or {}
@@ -247,6 +284,7 @@ def command(text, st, cache, send=send_with_chart, asked=None):
     gg = (cache or {}).get('gg')
     if 'пінг' in t or t.startswith('/ping'):
         a = time.time(); ok = tg_call('getMe'); send(G.ping(gg, st, asked, (time.time() - a) * 1000 if ok else None) if gg else 'Ще запускаюсь, спробуй за хвилину.')
+    elif 'дзвін' in t or t.startswith('/call'): p = call_panel(st); tg_send(p[0], None, p[1])
     elif 'активні' in t or t.startswith('/active'): send(G.active(gg, st) if gg and gg.x else 'Даних ще немає: перша перевірка ринку буде за хвилину.')
     elif 'вимикачі' in t or 'стратегії' in t or t.startswith('/strategies'): p = G.panel(st); tg_send(p['text'], None, p['markup'])
     elif 'рівні' in t or 'золото' in t or t.startswith('/gold'): send(G.status(gg, st) if gg and gg.x else 'Даних ще немає: перша перевірка ринку буде за хвилину.')
@@ -256,7 +294,7 @@ def command(text, st, cache, send=send_with_chart, asked=None):
         except Exception: send(f"Зараз стоп не більше {st.get('usd', 100):g}$. Щоб змінити, напиши так: /risk 100" if k == 'usd' else f"Зараз 1 лот GER40 = {st.get('gerlot', 1):g}€ за пункт. Щоб змінити, напиши так: /gerlot 1")
     elif t.startswith('/spread'):
         try:
-            q = [float(z.replace(',', '.')) for z in t.split()[1:5]]; assert len(q) in (2, 4) and all(0 <= v < m for v, m in zip(q, (5, 30, 500, 50))); st['spread'] = {**st.get('spread', {}), **dict(zip(('XAU', 'GER', 'BTC', 'ETH'), q))}; G.S.SPREAD.update(st['spread']); send('Записав спред: ' + SPR())
+            q = [float(z.replace(',', '.')) for z in t.split()[1:6]]; assert len(q) in (2, 4, 5) and all(0 <= v < m for v, m in zip(q, (5, 30, 500, 50, 10))); q[4:] = [v / 1e4 for v in q[4:]]; st['spread'] = {**st.get('spread', {}), **dict(zip(('XAU', 'GER', 'BTC', 'ETH', 'EUR'), q))}; G.S.SPREAD.update(st['spread']); send('Записав спред: ' + SPR())
         except Exception: send('Зараз ' + SPR() + '. Щоб змінити, напиши так: /spread 0.65 2.5 20 1')
     elif t.startswith('/coinlot'):
         try: q = [float(z.replace(',', '.')) for z in t.split()[1:3]]; assert len(q) == 2 and all(0 < v <= 1000 for v in q); st['coinlot'] = dict(BTC=q[0], ETH=q[1]); send(f'Записав: 1 лот BTC = {q[0]:g} монет, 1 лот ETH = {q[1]:g} монет.')
@@ -282,12 +320,21 @@ def poll_commands(st, cache, wait=0):
         if cb:                                                               # a button under a message: a switch or 'Не брав цю угоду'
             q = cb.get('message') or {}; note = ''
             if str((q.get('chat') or {}).get('id')) == str(chat):
+                st['tguser'] = (cb.get('from') or {}).get('username') or st.get('tguser')
                 k, _, v = str(cb.get('data')).partition(':'); at = dict(chat_id=chat, message_id=q.get('message_id'))
                 if k == 'sw' and v in G.DEFAULT: G.toggle(st, v); note = G.NAME[v] + (': увімкнено' if G.sw(st)[v] else ': вимкнено'); tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(G.panel(st)['markup'])))
+                elif k in ('cl', 'cs'):
+                    if v == 'test':
+                        if st.get('tguser'): call_now(st['tguser'], 'Це тестовий дзвінок. Все працює.', True); note = 'Дзвоню, зачекай до хвилини'
+                        else: note = 'Спершу зроби username у Telegram'
+                    elif k == 'cl' and v in CALL_MODES: st['call'] = v; note = CALL_MODES[v]
+                    elif k == 'cs' and v in G.NAME: st.setdefault('callsw', {})[v] = not call_on(st, v); note = G.NAME[v] + (': дзвоню' if call_on(st, v) else ': без дзвінка')
+                    if v != 'test': tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(call_panel(st)[1])))
                 elif k == 'no': had = len(st.get('open', [])); st['open'] = [o for o in st.get('open', []) if o['id'] != v]; note = 'Прибрав з обліку' if len(st['open']) < had else 'Її вже немає в обліку'; tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(dict(inline_keyboard=[]))))
                 n += 1
             tg_call('answerCallbackQuery', data=dict(callback_query_id=cb.get('id'), text=note)); continue
         if str((m.get('chat') or {}).get('id')) != str(chat) or not m.get('text'): continue          # only the owner's chat is answered
+        st['tguser'] = (m.get('from') or {}).get('username') or st.get('tguser')
         try: command(m['text'], st, cache, asked=time.time() - m.get('date', time.time())); n += 1
         except Exception as e: print('command failed:', repr(e)[:300])
     if j['result']: save_state(st)
@@ -309,6 +356,7 @@ def hello(gg, st):
             x = gg.ger_view(); gg.info['ger'] = G.S.ger(x, x.t[-1] - np.timedelta64(20, 'h'))[1]
     except Exception as e: err.append(repr(e)[:200])
     tg_send('✅ Бот запущено, працюю постійно.'); tg_send(G.active(gg, st)); tg_send(G.ping(gg, st))
+    if st.get('call', 'off') == 'off': tg_send('📞 Дзвінок на вхід поки вимкнено. Натисни «📞 Дзвінок», щоб налаштувати.')
     if err: tg_send('Є проблеми:\n' + '\n'.join(err))
 
 def one_pass(key, st, now, want_brief=None):
@@ -334,7 +382,7 @@ def main():
             lines.append(f"{pair}: свічок {len(df)}, з {df.u.iloc[0]:%d.%m.%Y}; угод {s['n']}" + (f", плюсових {int(round(s['wr'] * s['n']))}, сума {s['tot']:+.1f}R" if s['n'] else ''))
             for x in tr: lines.append(f"  {pair};{x['te']:%Y-%m-%d %H:%M};{x['dir']};{x['pe']:.5f};{x['sl']:.5f};{x['tp']:.5f};{x['rr']};{x['r']};{x['how']}")
         print('\n'.join(lines)); tg_send('\n'.join(lines)[:3900]); return
-    st = load_state(); gg = G.GG(STORE); cache = dict(gg=gg)
+    st = load_state(); gg = G.GG(STORE); gg.ring = ring; cache = dict(gg=gg)
     tg_call('setMyCommands', data=dict(commands=json.dumps([dict(command=c, description=d) for c, d in COMMANDS])))
     if a.test:
         err = gg.check(st, tg_send); gg.save()
