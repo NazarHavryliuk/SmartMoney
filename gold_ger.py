@@ -1,25 +1,28 @@
-"""Live part of the four systems (rules are in strat.py): candles, 'Готуйся' / 'Вхід' / 'Відбій' / result messages, switches, ping.
+"""Live part of the seven systems (rules are in strat.py): candles, 'Готуйся' / 'Вхід' / 'Відбій' / result messages, switches, ping.
 Gold: Deriv public market data (official, no key). GER40: biquote.io (a broker's MT5 feed, no key, with the night hours), moved to the level of Deriv, whose prices stand within
 a few points of the user's MT5; each source checks the other. If biquote does not answer, GER40 is read from Deriv alone (09:00-22:30 Kyiv only).
-Gold falls back to Twelve Data when Deriv does not answer. The bot never trades: it only writes."""
+Gold falls back to Twelve Data when Deriv does not answer. BTC and ETH: Deriv, then Binance's public market data, then Coinbase (no keys). The bot never trades: it only writes."""
 import os, json, time, io
 import numpy as np, pandas as pd
 import strat as S, mtf_engine as M
 
-SYS = ('day', 'ath', 'ngt', 'ger')
-NAME = dict(day='Золото, денна', ath='Золото біля максимуму', ngt='Золото, ніч', ger='GER40', EURUSD='EURUSD', GBPUSD='GBPUSD', prep='Попередження «Готуйся»', stop2='Не більше 2 стопів на день')
-HOURS = dict(day='03–05, 10–14, 15–20, ціль 3R', ath='ціль 5R', ngt='02–05, ціль 8R', ger='10–13, ціль 3R', EURUSD='10–14, 15–20', GBPUSD='10–14, 15–20', prep='усі стратегії', stop2='після двох сигнали з позначкою «пропустити»')
-DEFAULT = dict(day=True, ath=True, ngt=True, ger=True, EURUSD=True, GBPUSD=True, prep=True, stop2=False)
-SYM = dict(XAU='frxXAUUSD', GER='OTC_GDAXI', EURUSD='frxEURUSD', GBPUSD='frxGBPUSD', USDJPY='frxUSDJPY', USDCHF='frxUSDCHF')
+SYS = ('day', 'ath', 'ngt', 'ger', 'wkg', 'wkc', 'ncr'); COINS = ('BTC', 'ETH')
+CORE = ('day', 'ath', 'ngt', 'ger')                # these share the limit of two open trades; the strong week and the crypto night have places of their own
+HALF = dict(ncr=.5)                                # part of /risk used by the system
+NAME = dict(day='Золото, денна', ath='Золото біля максимуму', ngt='Золото, ніч', ger='GER40', wkg='Золото, сильний тиждень', wkc='Крипта, сильний тиждень', ncr='Крипта, нічний ривок', EURUSD='EURUSD', GBPUSD='GBPUSD', prep='Попередження «Готуйся»', stop2='Не більше 2 стопів на день')
+HOURS = dict(day='03–05, 10–14, 15–20, ціль 3R', ath='ціль 5R', ngt='02–05, ціль 8R', ger='10–13, ціль 3R', wkg='02–22, 5R', wkc='BTC і ETH, 02–22, 5R', ncr='BTC і ETH, 02–10, 3R, пів ризику', EURUSD='10–14, 15–20', GBPUSD='10–14, 15–20', prep='усі стратегії', stop2='після двох сигнали з позначкою «пропустити»')
+DEFAULT = dict(day=True, ath=True, ngt=True, ger=True, wkg=True, wkc=True, ncr=True, EURUSD=True, GBPUSD=True, prep=True, stop2=False)
+SYM = dict(XAU='frxXAUUSD', GER='OTC_GDAXI', BTC='cryBTCUSD', ETH='cryETHUSD', EURUSD='frxEURUSD', GBPUSD='frxGBPUSD', USDJPY='frxUSDJPY', USDCHF='frxUSDCHF')
 URL = 'wss://api.derivws.com/trading/v1/options/ws/public'
 FRESH = 25; MAXOPEN = 2; STEP = {60: 'm1', 300: 'm5', 3600: 'h1'}
-MINRR = dict(day=2, ger=2, ath=3, ngt=5)         # beyond the price where the target is closer than this many stops the entry is late
+MINRR = dict(day=2, ger=2, ath=3, ngt=5, wkg=3, wkc=3, ncr=2)         # beyond the price where the target is closer than this many stops the entry is late
 COL = ['t', 'o', 'h', 'l', 'c']
 now_utc = lambda: pd.Timestamp.now(tz='UTC').tz_localize(None)
 srv = lambda u: (pd.DatetimeIndex(pd.to_datetime(u)).tz_localize('UTC').tz_convert('America/New_York').tz_localize(None) + pd.Timedelta(hours=7)).as_unit('ns')
 ky = lambda t: M.to_kyiv([pd.Timestamp(t)])[0]
 HM = lambda t: ky(t).strftime('%H:%M')
-eid_of = lambda e: f"{e['sys']}{e['typ'][:4]}{e['u']}:{pd.Timestamp(e['t']):%Y%m%d%H%M}"
+mk_of = lambda e: e.get('m') or ('GER' if e['sys'] == 'ger' else 'XAU')          # the instrument of an entry, a warning or an open trade
+eid_of = lambda e: f"{e['sys']}{e['typ'][:4]}{e['u']}:{pd.Timestamp(e['t']):%Y%m%d%H%M}" + (e['m'] if e.get('m') in COINS else '')
 sw = lambda st: {**DEFAULT, **st.get('sw', {})}
 
 # ---------------------------------------------------------------- sources
@@ -96,6 +99,32 @@ class Feed:
         if 'values' not in j: s.note('Twelve Data', t0, j.get('message')); raise RuntimeError('Twelve Data XAU/USD: ' + str(j.get('message'))[:120])
         s.note('Twelve Data', t0); d = pd.DataFrame(j['values']); return pd.DataFrame(dict(u=pd.to_datetime(d['datetime']), o=d.open.astype(float), h=d.high.astype(float), l=d.low.astype(float), c=d.close.astype(float)))
 
+    def binance(s, key, g, start, end=None):
+        import requests
+        t0 = time.time(); ms = lambda t: int(pd.Timestamp(t).timestamp() * 1000); a, z, out = ms(start), ms(end if end is not None else now_utc()), []
+        try:
+            while a < z and len(out) < 12000:
+                q = requests.get('https://data-api.binance.vision/api/v3/klines', params=dict(symbol=key + 'USDT', interval={300: '5m', 3600: '1h'}[g], startTime=a, endTime=z, limit=1000), timeout=15)
+                if q.status_code != 200: raise RuntimeError(f'{q.status_code} {q.text[:80]}')
+                q = q.json(); out += q
+                if len(q) < 1000: break
+                a = q[-1][0] + g * 1000
+            assert out, 'no candles'
+        except Exception as e: s.note('Binance', t0, repr(e)); raise
+        s.note('Binance', t0); return pd.DataFrame(dict(u=pd.to_datetime([q[0] for q in out], unit='ms'), **{a: [float(q[k]) for q in out] for a, k in zip('ohlc', (1, 2, 3, 4))}))
+    def coinbase(s, key, g, start, end=None):
+        import requests
+        t0 = time.time(); a, z, out = pd.Timestamp(start), pd.Timestamp(end if end is not None else now_utc()), []
+        try:
+            while a < z and len(out) < 12000:
+                b = min(z, a + pd.Timedelta(seconds=g * 299)); q = requests.get(f'https://api.exchange.coinbase.com/products/{key}-USD/candles', params=dict(granularity=g, start=a.isoformat(), end=b.isoformat()), headers={'User-Agent': 'monitor'}, timeout=15)
+                if q.status_code != 200: raise RuntimeError(f'{q.status_code} {q.text[:80]}')
+                out += q.json(); a = b + pd.Timedelta(seconds=g)
+                if a < z: time.sleep(.15)
+            assert out, 'no candles'
+        except Exception as e: s.note('Coinbase', t0, repr(e)); raise
+        s.note('Coinbase', t0); d = pd.DataFrame(dict(u=pd.to_datetime([q[0] for q in out], unit='s'), o=[float(q[3]) for q in out], h=[float(q[2]) for q in out], l=[float(q[1]) for q in out], c=[float(q[4]) for q in out])); return d.sort_values('u').drop_duplicates('u').reset_index(drop=True)
+
 def clean(t, p, thr, now):
     """wrong quotes of the source: the price jumps away in ONE tick and comes back in ONE tick within 3 minutes (28.12.2026 12:01: GER40 -85 points for 35 seconds,
     no other broker had it). A real move passes through the prices between. -> (mask of good ticks, a jump is still open)"""
@@ -115,13 +144,22 @@ def clean(t, p, thr, now):
 def ger_src(): return 'Deriv'
 
 class GG:
-    DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 3.6}
+    DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 3.6, ('BTC', 300): 32, ('BTC', 3600): 140, ('ETH', 300): 32, ('ETH', 3600): 140}
     def __init__(s, store, feed=None, now=now_utc, pause=5.5):
-        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0; s.fix = {}; s.bad = {}; s.why = ''; s.off = None
+        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src(), 'BTC': 'Deriv', 'ETH': 'Deriv'}; s.slot = {}; s.keep_ = ('XAU', 'GER') + COINS; s.tw = 0; s.fix = {}; s.bad = {}; s.why = ''; s.off = None
     # ---- candles
     def path(s, key, g): return os.path.join(s.store, f"{key}_{STEP[g]}_{'Deriv' if key == 'GER' else 'x'}.csv")
     def page(s, key, g, start, end=None):
         if key == 'GER' and s.src['GER'] == 'OANDA': return s.f.oanda(g, start, end)
+        if key in COINS:                                                       # one source for the whole load: a mix of sources would leave steps in the price
+            last = None
+            for nm, fn in (('Deriv', lambda: s.f.deriv(key, g, start, end)), ('Binance', lambda: s.f.binance(key, g, start, end)), ('Coinbase', lambda: s.f.coinbase(key, g, start, end))):
+                try:
+                    r = fn()
+                    if not len(r): raise RuntimeError(nm + ': no candles')
+                    s.src[key] = nm; return r
+                except Exception as e: last = e
+            raise last
         try:
             r = s.f.deriv(key, g, start, end)
             if key == 'XAU': s.src['XAU'] = 'Deriv'
@@ -134,7 +172,7 @@ class GG:
         """stored candles + the newest ones; missing history is loaded page by page. Server clock, the last candle may be forming"""
         days = days or s.DAYS[key, g]; now = s.now(); start = now - pd.Timedelta(days=days); f = s.path(key, g); d = s.mem.get((key, g))
         if d is None:
-            d = pd.read_csv(f, parse_dates=['u']) if g != 60 and key in ('XAU', 'GER') and os.path.exists(f) else pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
+            d = pd.read_csv(f, parse_dates=['u']) if g != 60 and key in s.keep_ and os.path.exists(f) else pd.DataFrame(columns=['u', 'o', 'h', 'l', 'c'])
         hole = len(d) == 0 or d.u.iloc[0] > start + pd.Timedelta(days=5) and not getattr(s, 'short_' + key + str(g), False)
         a = d.u.iloc[-1] - pd.Timedelta(seconds=3 * g) if len(d) and not hole else start
         new = s.page(key, g, a); 
@@ -146,13 +184,13 @@ class GG:
                 new = pd.concat([more, new], ignore_index=True)
             if a == start and new.u.iloc[0] > start + pd.Timedelta(days=5): setattr(s, 'short_' + key + str(g), True)      # the source has no older candles: do not ask again
             d = pd.concat([d[d.u < new.u.iloc[0]], new], ignore_index=True) if len(d) else new
-        d = d[d.u >= start - pd.Timedelta(days=5)]; t = srv(d.u.values); ok = np.asarray(t.dayofweek < 5); d = d[ok].reset_index(drop=True); s.mem[key, g] = d
-        if hole and g != 60 and key in ('XAU', 'GER'): s.save()                        # a stopped job must not load it again
+        d = d[d.u >= start - pd.Timedelta(days=5)]; t = srv(d.u.values); ok = np.asarray(t.dayofweek < 5) | (key in COINS); d = d[ok].reset_index(drop=True); s.mem[key, g] = d
+        if hole and g != 60 and key in s.keep_: s.save()                        # a stopped job must not load it again
         r = d.rename(columns={'u': 't'}); r['t'] = srv(d.u.values); return r
     def save(s):
         os.makedirs(s.store, exist_ok=True)
         for (k, g), d in s.mem.items():
-            if g != 60 and k in ('XAU', 'GER'): d.to_csv(s.path(k, g), index=False)
+            if g != 60 and k in s.keep_: d.to_csv(s.path(k, g), index=False)
             elif k == 'GERb': d.to_csv(os.path.join(s.store, f'GERb_{STEP[g]}.csv'), index=False)
     def fixed(s, key, g, d):
         """puts the repaired candles over the ones of the source"""
@@ -248,6 +286,7 @@ class GG:
     def view(s, key, h1=None):
         if key == 'GER': return s.ger_view()
         d = s.candles(key, 300); x = s.ctx(key, s.fixed(key, 300, d), h1)
+        if key in COINS: return x
         try:
             if s.repair(key, x): x = s.ctx(key, s.fixed(key, 300, d), h1)
         except Exception as e: s.f.note('Deriv', time.time(), 'тики: ' + repr(e)[:80])
@@ -256,6 +295,21 @@ class GG:
         t = srv([s.now()])[0]; closed = m5.t.iloc[-1] + pd.Timedelta(minutes=5) <= t; x = S.Ctx(m5, h1, closed=closed)
         if key == 'GER' and s.src['GER'] == 'Deriv': x.A = x.A * 1.09                        # the day range without the night is 8-9% smaller
         x.age = (t - m5.t.iloc[-1]).total_seconds() / 60 - 5; s.x[key] = x; return x
+    def coins(s, on, st, since, now, err):
+        """BTC and ETH: once per 5m candle"""
+        E, P_ = [], []; slot = int((pd.Timestamp(now) - pd.Timestamp('2020-01-01')).total_seconds() - 5) // 300
+        for m in COINS:
+            if not (on['wkc'] or on['ncr'] or any(mk_of(o) == m for o in st.get('open', []))): continue
+            try:
+                if s.slot.get(m) != slot or s.x.get(m) is None:
+                    h = f'{now:%Y%m%d%H}'
+                    if s.mem.get((m, 3600)) is None or s.info.get('h' + m) != h: s.info['c' + m] = s.candles(m, 3600); s.info['h' + m] = h
+                    s.view(m, s.info['c' + m]); s.slot[m] = slot
+                x = s.x[m]
+                if on['wkc']: E += S.strong_week(x, since, m, 'wkc'); P_ += S.strong_week_prep(x, m, 'wkc')
+                if on['ncr']: E += S.crypto_night(x, since, m); P_ += S.crypto_night_prep(x, m)
+            except Exception as e: err.append(f'{m}: ' + repr(e)[:160])
+        return E, P_
     # ---- one check
     def scan(s, st):
         """-> entries, zones to announce. Every instrument is on its own: a failure of one source does not stop the other"""
@@ -265,18 +319,45 @@ class GG:
                 x = s.view('GER')
                 e, today = S.ger(x, since); E += e; Pz += S.ger_prep(x, today); s.info['ger'] = today
             except Exception as e: err.append('GER40: ' + repr(e)[:160])
-        if on['day'] or on['ath'] or on['ngt'] or any(o['m'] == 'XAU' for o in st.get('open', [])):
+        if on['day'] or on['ath'] or on['ngt'] or on['wkg'] or any(o['m'] == 'XAU' for o in st.get('open', [])):
             try:
                 if s.mem.get(('XAU', 3600)) is None or s.info.get('h1') != f'{now:%Y%m%d%H}': s.h1 = s.candles('XAU', 3600); s.info['h1'] = f'{now:%Y%m%d%H}'
                 x = s.view('XAU', s.h1)
                 if on['day']: e, K, F = S.day(x, since); E += e; Pz += S.day_prep(x, K, F); s.info['day'] = (K, F)
                 if on['ath']: e, Z, q = S.ath(x, since); E += e; Pz += S.ath_prep(x, Z); s.info['ath'] = q
+                if on['wkg']: E += S.strong_week(x, since, 'XAU', 'wkg'); Pz += S.strong_week_prep(x, 'XAU', 'wkg')
                 if on['ngt'] and 110 <= hm <= 302:
                     fx = {p: s.candles(p, 300, 12) for p in ('EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF')} if s.info.get('fxt', '') != f'{now:%Y%m%d%H}{now.minute // 30}' else s.info['fx']
                     s.info['fx'] = fx; s.info['fxt'] = f'{now:%Y%m%d%H}{now.minute // 30}'; m1 = s.fixed('XAU', 60, s.candles('XAU', 60)); t = srv([now])[0]; m1 = m1[m1.t + pd.Timedelta(minutes=1) <= t].tail(720)
                     LV = {tf: S.levels(x.mix, tf) for tf in ('1h', '4h', '1D')}; E += S.night(x, m1, fx, since, LV); Pz += S.night_prep(x, LV['4h'], fx)
             except Exception as e: err.append('Золото: ' + repr(e)[:160])
+        a, b = s.coins(on, st, since, now, err); E += a; Pz += b
         return [e for e in E if on[e['sys']]], [p for p in Pz if on[p['sys']]], err
+    def exits(s, st, say, today):
+        for o in list(st.get('open', [])):                                                     # the open ones: stop or target
+            x = s.x.get(o['m'])
+            if x is None: continue
+            d = x.all; w = d[d.t >= pd.Timestamp(o['from'])]
+            ask = S.SPREAD[o['m']] if o['u'] < 0 else 0                        # a sale is closed by the ask price
+            for t, h, l in zip(w.t, w.h.values + ask, w.l.values + ask):
+                stop = l <= o['S'] if o['u'] > 0 else h >= o['S']; tg = h >= o['T'] if o['u'] > 0 else l <= o['T']
+                if not (stop or tg): continue
+                st['open'].remove(o); r = -1 if stop else S.RR[o['sys']]
+                if stop: st.setdefault('stops', {})[today] = st.get('stops', {}).get(today, 0) + 1
+                st['hist'] = (st.get('hist', []) + [dict(sys=o['sys'], t=o['t'], x=str(t), r=r)])[-300:]
+                say(f"{'🛑' if stop else '🏁'} {title(o)} від {o['hm']}: {'стоп, −1R' if stop else f'ціль, +{r}R'}" + ('\nСьогодні вже 2 стопи.' if stop and st['stops'][today] == 2 and sw(st)['stop2'] else ''), None, None, False); break
+    def follow(s, st, send):
+        """nights and weekends: only the open trades on BTC and ETH, the coins never close"""
+        if not any(mk_of(o) in COINS for o in st.get('open', [])): return []
+        S.SPREAD.update(st.get('spread', {})); err = []; now = s.now(); on = dict(wkc=False, ncr=False); s.coins(on, st, np.datetime64(srv([now])[0].to_datetime64(), 'ns'), now, err)
+        s.exits(st, (lambda *a, **k: None) if st.get('paused') else send, f'{ky(srv([now])[0]):%Y%m%d}'); return err
+    def wakes(s, st, say, today):
+        """tells once a day that a rare system has woken up"""
+        old = st.setdefault('act', {}); on = sw(st)
+        for k, a, txt in awake(s):
+            if not on[k.split(':')[0]]: continue
+            if a and old.get(k) is False and st.setdefault('told', {}).get(k) != today: st['told'][k] = today; say('📡 Прокинулась стратегія: ' + txt, None, None, True)
+            old[k] = bool(a)
     def check(s, st, send):
         """send(text, png, markup, quiet)"""
         S.SPREAD.update(st.get('spread', {})); T0 = time.time(); on = sw(st); E, Pz, err = s.scan(st); now = srv([s.now()])[0]; quiet = bool(st.get('paused')); sent = st.setdefault('sent', []); op = st.setdefault('open', []); pr = st.setdefault('prep', {}); today = f'{ky(now):%Y%m%d}'
@@ -287,35 +368,25 @@ class GG:
                 if o['m'] == key and t0 <= pd.Timestamp(o['t']) <= t0 + pd.Timedelta(minutes=40) and o['id'] not in alive:
                     op.remove(o); st.pop('gday', None); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. Сигнал з'явився через хибне котирування джерела, на ринку такої ціни не було. Якщо ти вже відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
             for q in [q for q in sent if q.startswith('P' + today) and (q[len(today) + 1] == 'g') == (key == 'GER')]:           # a true touch later must be announced again
-                if q[1:] in pr and q[1:] not in {f"{today}{p['id']}" for p in Pz}: sent.remove(q)
+                if q[1:] in pr and mk_of(pr[q[1:]]) == key and q[1:] not in {f"{today}{p['id']}" for p in Pz}: sent.remove(q)
         if s.src['GER'] == 'biquote' and on['ger'] and s.x.get('GER') is not None and not any(q.startswith('GER40') for q in err):      # a GER40 entry given by the weaker source: the main one must know it too
             for o in list(op):
                 if o['sys'] == 'ger' and o.get('src') != 'biquote' and f"{ky(o['t']):%Y%m%d}" == today and not any(e['sys'] == 'ger' and abs((pd.Timestamp(e['t']) - pd.Timestamp(o['t'])).total_seconds()) <= 2400 for e in E):
                     op.remove(o); st.pop('gday', None); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. На повних котируваннях цього сигналу немає, я прибрав його з обліку. Якщо ти відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
-        for o in list(op):                                                     # the open ones: stop or target
-            x = s.x.get(o['m'])
-            if x is None: continue
-            d = x.all; w = d[d.t >= pd.Timestamp(o['from'])]
-            ask = S.SPREAD[o['m']] if o['u'] < 0 else 0                        # a sale is closed by the ask price
-            for t, h, l in zip(w.t, w.h.values + ask, w.l.values + ask):
-                stop = l <= o['S'] if o['u'] > 0 else h >= o['S']; tg = h >= o['T'] if o['u'] > 0 else l <= o['T']
-                if not (stop or tg): continue
-                op.remove(o); r = -1 if stop else S.RR[o['sys']]
-                if stop: st.setdefault('stops', {})[today] = st.get('stops', {}).get(today, 0) + 1
-                st['hist'] = (st.get('hist', []) + [dict(sys=o['sys'], t=o['t'], x=str(t), r=r)])[-300:]
-                say(f"{'🛑' if stop else '🏁'} {title(o)} від {o['hm']}: {'стоп, −1R' if stop else f'ціль, +{r}R'}" + ('\nСьогодні вже 2 стопи.' if stop and st['stops'][today] == 2 and on['stop2'] else ''), None, None, False); break
+        s.exits(st, say, today)
+        s.wakes(st, say, today)
         for e in E:
             step = 1 if e['sys'] == 'ngt' else 0 if e.get('typ') == 'A' else 5; tc = pd.Timestamp(e['t']) + pd.Timedelta(minutes=step); eid = eid_of(e)
             if eid in sent: continue
             if e['sys'] == 'ger' and st.get('gday') == f'{ky(tc):%Y%m%d}': sent.append(eid); continue
             if e['sys'] == 'ngt' and any(abs((tc - pd.Timestamp(q)).total_seconds()) < 1800 for q in [st.get('lastn', '2000-01-01')]): continue
-            if e['sys'] == 'ath' and any(o['sys'] == 'ath' for o in op): sent.append(eid); continue
+            if e['sys'] in ('ath', 'wkg', 'wkc') and any(o['sys'] == e['sys'] for o in op) or e['sys'] == 'ncr' and any(o['sys'] == 'ncr' and o['m'] == e['m'] for o in op): sent.append(eid); continue
             late = (now - tc).total_seconds() / 60 - (5 if e.get('typ') == 'A' else 0); sent.append(eid)
             if late > FRESH: continue
-            e['m'] = 'GER' if e['sys'] == 'ger' else 'XAU'; x = s.x[e['m']]; u, d = e['u'], e['d']; e['S'] = e['E'] - u * d; e['T'] = e['E'] + u * S.RR[e['sys']] * d; skip = ''
-            if len(op) >= MAXOPEN: skip = 'вже відкрито 2 угоди'
+            e['m'] = mk_of(e); x = s.x[e['m']]; u, d = e['u'], e['d']; e['S'] = e['E'] - u * d; e['T'] = e['E'] + u * S.RR[e['sys']] * d; skip = ''
+            if e['sys'] in CORE and sum(o['sys'] in CORE for o in op) >= MAXOPEN: skip = 'вже відкрито 2 угоди'
             elif on['stop2'] and st.get('stops', {}).get(today, 0) >= 2: skip = 'сьогодні вже 2 стопи'
-            for k in [k for k, p in pr.items() if p['sys'] == e['sys']]: pr.pop(k)
+            for k in [k for k, p in pr.items() if p['sys'] == e['sys'] and mk_of(p) == e['m']]: pr.pop(k)
             if e['sys'] == 'ngt': st['lastn'] = str(tc)
             if e['sys'] == 'ger': st['gday'] = f'{ky(tc):%Y%m%d}'
             mk = None
@@ -326,61 +397,70 @@ class GG:
         cur = {f"{today}{p['id']}": p for p in Pz}
         for k, p in list(pr.items()):                                          # a zone that no longer works
             if k in cur: continue
-            x = s.x.get('GER' if p['sys'] == 'ger' else 'XAU'); why = ''
+            x = s.x.get(mk_of(p)); why = ''
             if not k.startswith(today): pr.pop(k); continue
             hm = ky(now).hour * 60 + ky(now).minute
             if err and x is None: continue
             if p['sys'] == 'ger': why = 'вікно 10–13 закінчилось' if hm > 782 else 'ціна надто довго під рівнем' if (s.info.get('ger') or {}).get('over') else 'потік 4h змінився' if (s.info.get('ger') or {}).get('F4', 1) <= 0 else 'ціна відійшла від рівня' if x.price > p['lv'] + .35 * p['A'] else ''
             elif p['sys'] == 'ngt': why = 'ніч закінчилась' if hm > 302 else ''
             elif p['sys'] == 'ath': why = 'розвороту вгору не вийшло' if s.x.get('XAU') is not None else ''
+            elif p['sys'] in ('wkg', 'wkc'):
+                if x is None: continue
+                mv, rg = S.week(x); why = 'сильний тиждень закінчився' if not (abs(mv) > S.WK['mv'] and rg > S.WK['rg']) else 'на сьогодні вікно закрилось' if hm >= 1315 else 'ціна відійшла від рівня' if abs(x.price - p['lv']) > .35 * p['A'] else ''
+            elif p['sys'] == 'ncr': why = 'ніч закінчилась' if hm > 605 else 'ривок згас' if x is not None and abs(x.price - x.c[-12]) < .15 * p['A'] else ''
             else: why = 'вікно для входу закрилось' if not S.in_day_window(hm) else 'ціна відійшла від рівня' if abs(x.price - p['lv']) > .35 * p['A'] else ''
             if why:
                 pr.pop(k)
                 if on['prep']: say(f"✖️ {HM(now)} Відбій: {title(p)}. {why[0].upper() + why[1:]}.", None, None, True)
-        if on['prep'] and len(op) < MAXOPEN:
+        full = sum(o['sys'] in CORE for o in op) >= MAXOPEN; hold = lambda p: full if p['sys'] in CORE else any(o['sys'] == p['sys'] and (p['sys'] != 'ncr' or o['m'] == p['m']) for o in op)
+        if on['prep']:
             for k, p in cur.items():
-                if k in pr or 'P' + k in sent: continue
+                if k in pr or 'P' + k in sent or hold(p): continue
+                if p['sys'] in ('wkg', 'wkc'):                                 # the pullbacks follow one another: one warning an hour is enough
+                    if (now - pd.Timestamp(st.get('last' + p['sys'], '2000-01-01'))).total_seconds() < 3600: continue
+                    st['last' + p['sys']] = str(now)
                 if p['sys'] == 'ath' and (now - pd.Timestamp(st.get('lasta', '2000-01-01'))).total_seconds() < 3600: continue      # near the record zones follow one another: one an hour is enough
                 if p['sys'] == 'ath': st['lasta'] = str(now)
-                sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A') else p[q] for q in ('sys', 'u', 'lv', 'A')}
-                say(prep_text(p, s, st), None if p['E'] is None else picture(p, s.x['GER' if p['sys'] == 'ger' else 'XAU'], True), None, p['sys'] == 'ngt')
+                sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A') else p[q] for q in ('sys', 'u', 'lv', 'A')}; pr[k]['m'] = mk_of(p)
+                say(prep_text(p, s, st), None if p['E'] is None else picture(p, s.x[mk_of(p)], True), None, p['sys'] == 'ngt')
         m = st.setdefault('m', {}); m['ticks'] = (m.get('ticks', []) + [int(time.time())])[-1500:]; m['dur'] = (m.get('dur', []) + [round(time.time() - T0, 1)])[-120:]
         if err: m['err'] = (m.get('err', []) + [f'{ky(now):%d.%m %H:%M} {q}' for q in err])[-30:]
         return err
 
 # ---------------------------------------------------------------- texts
-def P(sys, x): return f'{x:.1f}' if sys == 'ger' else f'{x:.2f}'
-def title(e): return NAME[e['sys']] + ', ' + ('купівля' if e['u'] > 0 else 'продаж')
+def P(sys, x, m=None): return f'{x:.0f}' if m == 'BTC' else f'{x:.1f}' if sys == 'ger' or m == 'ETH' else f'{x:.2f}'
+def title(e): return NAME[e['sys']] + (' ' + e['m'] if e.get('m') in COINS else '') + ', ' + ('купівля' if e['u'] > 0 else 'продаж')
 COMM = 5.                                       # commission of the account, $ per lot on gold and currencies (none on indices)
-def lots(st, sys, d, s=None):
+def lots(st, sys, d, s=None, m=None, price=0.):
     """-> (volume, loss at the stop in $): rounded DOWN, so that the stop with the commission costs no more than /risk (100 $ at first).
     d = distance to the stop: $ for gold, points for GER40, pips for EURUSD and GBPUSD"""
-    usd = float(st.get('usd', 100)); step = .01
+    usd = float(st.get('usd', 100)) * HALF.get(sys, 1); step = .01
     if sys == 'ger':                                                         # 1 lot = 1 euro a point, unless /gerlot says otherwise
         if s is not None and time.time() - st.get('eurt', 0) > 3600:
             try: a, p = s.f.tick('EURUSD'); st['eur'] = p if p > .5 else st.get('eur', 1.2); st['eurt'] = time.time()
             except Exception: pass
         one = d * float(st.get('gerlot', 1)) * float(st.get('eur', 1.2)); step = .1
+    elif m in COINS: one = (d + .0004 * price) * float(st.get('coinlot', {}).get(m, 1))          # 1 lot = 1 coin unless /coinlot says otherwise; commission 0.04% of the price
     elif sys in ('EURUSD', 'GBPUSD'): one = d * 10 + COMM
     else: one = d * 100 + COMM
     v = int(usd / one / step + 1e-9) * step; return round(v, 2), v * one
 def volume(st, e, s=None, about=''):
-    v, loss = lots(st, e['sys'], e['d'], s); usd = float(st.get('usd', 100))
+    m = mk_of(e); v, loss = lots(st, e['sys'], e['d'], s, m, e['E']); usd = float(st.get('usd', 100)) * HALF.get(e['sys'], 1); half = ', половинний ризик' if e['sys'] in HALF else ''
     if v <= 0: return f"📦 Лот: навіть найменший обсяг дасть більше {usd:.0f}$ збитку, пропусти"
-    return f"📦 Лот: {about}{v:.1f}" + f" (на стопі −{loss:.0f}$)" if e['sys'] == 'ger' else f"📦 Лот: {about}{v:.2f} (на стопі −{loss:.0f}$)"
+    return f"📦 Лот: {about}{v:.1f}" + f" (на стопі −{loss:.0f}$)" if e['sys'] == 'ger' else f"📦 Лот: {about}{v:.2f} (на стопі −{loss:.0f}$){half}" + ('\nЛот рахую як 1 лот = 1 монета, звір у MT5' if m in COINS and not st.get('coinlot') and not about else '')
 def warn(e, x, s):
     w = ''
     if x.age > 7: w += f"\n⚠️ Котирування відстають на {x.age:.0f} хв, звір ціну в MT5"
     if e['sys'] == 'ger' and s.src['GER'] == 'Deriv': w += f"\n⚠️ Звір у MT5: ціна справді була нижче {e['lv']:.0f} (±10) і останній імбаланс 4h угору"
     return w
 def prep_text(p, s, st):
-    x = s.x['GER' if p['sys'] == 'ger' else 'XAU']; y = p['sys']; t = f"⏳ {HM(srv([s.now()])[0])} Готуйся: {title(p)}\nЦіна зараз {P(y, x.price)}. {p['what'][0].upper() + p['what'][1:]}\n"
-    if p['E'] is not None: u, d = p['u'], p['d']; t += f"Орієнтовно вхід {P(y, p['E'])}, стоп {P(y, p['E'] - u * d)}, ціль {P(y, p['E'] + u * S.RR[y] * d)}, 1 до {S.RR[y]}\n{volume(st, p, s, '≈ ')}\n"
+    m = mk_of(p); x = s.x[m]; y = p['sys']; t = f"⏳ {HM(srv([s.now()])[0])} Готуйся: {title(p)}\nЦіна зараз {P(y, x.price, m)}. {p['what'][0].upper() + p['what'][1:]}\n"
+    if p['E'] is not None: u, d = p['u'], p['d']; t += f"Орієнтовно вхід {P(y, p['E'], m)}, стоп {P(y, p['E'] - u * d, m)}, ціль {P(y, p['E'] + u * S.RR[y] * d, m)}, 1 до {S.RR[y]}\n{volume(st, p, s, '≈ ')}\n"
     return t + f"{p['how']}\nШанс угоди {'до ' if p['sys'] == 'ger' and s.src['GER'] == 'Deriv' else ''}{p['ch']}, {p['lead']}" + warn(p, x, s)
 def entry_text(e, x, late, skip, st, s):
-    y, u = e['sys'], e['u']; lim = (e['T'] + u * 0 + MINRR[y] * e['S']) / (1 + MINRR[y]); past = u * (x.price - lim) > 0
-    t = f"{'⏭ Пропусти' if skip else '🟢 Вхід' if u > 0 else '🔴 Вхід'}: {title(e)} за {P(y, e['E'])}\n" + (f'Причина: {skip}\n' if skip else '')
-    t += f"Стоп {P(y, e['S'])} ({e['d']:.1f} {'п' if y == 'ger' else '$'}), ціль {P(y, e['T'])}, 1 до {S.RR[y]}\nСпред {S.SPREAD[e['m']]:g} враховано\n{e['why'][0].upper() + e['why'][1:]}\nЦіна зараз {P(y, x.price)}. " + ('Уже пізно, не брати' if past else f"Брати, поки не {'вище' if u > 0 else 'нижче'} {P(y, lim)}")
+    y, u, m = e['sys'], e['u'], mk_of(e); lim = (e['T'] + u * 0 + MINRR[y] * e['S']) / (1 + MINRR[y]); past = u * (x.price - lim) > 0
+    t = f"{'⏭ Пропусти' if skip else '🟢 Вхід' if u > 0 else '🔴 Вхід'}: {title(e)} за {P(y, e['E'], m)}\n" + (f'Причина: {skip}\n' if skip else '')
+    t += f"Стоп {P(y, e['S'], m)} ({P(y, e['d'], m if m != 'XAU' else None) if m in COINS else format(e['d'], '.1f')} {'п' if y == 'ger' else '$'}), ціль {P(y, e['T'], m)}, 1 до {S.RR[y]}\nСпред {S.SPREAD[m]:g} враховано\n{e['why'][0].upper() + e['why'][1:]}\nЦіна зараз {P(y, x.price, m)}. " + ('Уже пізно, не брати' if past else f"Брати, поки не {'вище' if u > 0 else 'нижче'} {P(y, lim, m)}")
     if late > 2: t += f'\nСигнал був {late:.0f} хв тому'
     return t + ('' if skip else '\n' + volume(st, e, s)) + warn(e, x, s)
 
@@ -398,8 +478,78 @@ def status(s, st):
         out.append('\n'.join(t))
     g, x = s.info.get('ger'), s.x.get('GER')
     if x is not None and g: out.append(f"🇩🇪 GER40 {x.price:.1f}, денний хід {g['A']:.0f} п\nПотік 4h: {'вгору, шукаємо купівлю' if g['F4'] > 0 else 'вниз, сьогодні без угод'}\nМінімум 09–10 ({pd.Timestamp(g['day']):%d.%m}): {g['L']:.1f}{', знято' if g['sw'] is not None else ''}")
-    op = st.get('open', []); out.append('Відкриті за моїм обліком: ' + ('; '.join(f"{title(o)} {P(o['sys'], o['E'])}" for o in op) if op else 'немає'))
+    c = []
+    for m in COINS:
+        x = s.x.get(m)
+        if x is not None: mv, rg = S.week(x); c.append(f"{m} {P('wkc', x.price, m)}: денний хід {x.A[-1]:.0f}$, за 5 діб {mv:+.1f} ходу (треба понад 2), розмах {rg:.1f} (треба понад 4), місяць {'тихий' if x.vr[-1] < S.NC['quiet'] else 'гучний'} ({x.vr[-1]:.2f}, треба до 0.9)")
+    if c: out.append('🪙 Крипта\n' + '\n'.join(c))
+    op = st.get('open', []); out.append('Відкриті за моїм обліком: ' + ('; '.join(f"{title(o)} {P(o['sys'], o['E'], o['m'])}" for o in op) if op else 'немає'))
     return '\n\n'.join(out)
+
+def span(q):
+    """trading days -> words"""
+    a, _, b = q
+    if b <= 1: return 'завтра'
+    w = lambda n, one, few, many: f'{n} ' + (one if n % 10 == 1 and n % 100 != 11 else few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many)
+    if b < 10: return f'{a:.0f}–{w(int(b), "день", "дні", "днів")}' if a < b else w(int(b), 'день', 'дні', 'днів')
+    if b < 42: a, b = max(1, round(a / 5)), round(b / 5); return f'{a}–{w(b, "тиждень", "тижні", "тижнів")}' if a < b else w(b, 'тиждень', 'тижні', 'тижнів')
+    if a >= 252: return 'понад рік'
+    lo = f'{max(1, round(a / 5))} тиж' if a < 21 else f'{round(a / 21)}'; return f'{lo} – {w(round(b / 21), "місяць", "місяці", "місяців")}'
+
+def awake(s):
+    """-> [(key, awake now, text)] of the systems that sleep for weeks"""
+    out = []; x = s.x.get('XAU')
+    if x is not None:
+        mv, rg = S.week(x); out.append(('wkg', abs(mv) > S.WK['mv'] and rg > S.WK['rg'], f"{NAME['wkg']}. За 5 діб {mv:+.1f} денного ходу. Чекаю відкат і злам у бік руху, 02:00–22:00."))
+        if s.info.get('ath') is not None: out.append(('ath', s.info['ath'] < .5, f"{NAME['ath']}. До рекорду менше половини денного ходу."))
+    for m in COINS:
+        x = s.x.get(m)
+        if x is None: continue
+        mv, rg = S.week(x); out += [('wkc:' + m, abs(mv) > S.WK['mv'] and rg > S.WK['rg'], f"{NAME['wkc']} {m}. За 5 діб {mv:+.1f} денного ходу. Чекаю відкат і злам у бік руху, 02:00–22:00."), ('ncr:' + m, bool(x.vr[-1] < S.NC['quiet']), f"{NAME['ncr']} {m}. Місяць став тихим, чекаю ривка 02:00–10:00.")]
+    return out
+
+def active(s, st):
+    """the screen 'which systems work now, which sleep and for how long'"""
+    on = sw(st); now = ky(srv([s.now()])[0]); hm = now.hour * 60 + now.minute; wd = now.weekday() < 5; A, Z, O = [], [], []; op = st.get('open', [])
+    def put(k, live, txt, nm=None):
+        nm = nm or NAME[k]
+        if not on[k]: O.append(NAME[k]) if NAME[k] not in O else None; return
+        (A if live else Z).append((f"🟢 {nm}\n{txt}\nПопередження: {S.WARN[k]}" if live else f"😴 {nm}\n{txt}"))
+    sleep = lambda k, v: f"Прокидається зазвичай через {span(S.wake(k, v))}"
+    g = s.info.get('ger')
+    if g:
+        fresh = pd.Timestamp(g['day']).date() == now.date()
+        if g['F4'] > 0:
+            w = 'Сьогодні вхід уже був, далі завтра з 10:00' if fresh and g['hit'] else 'На сьогодні вікно закрите, далі наступного дня з 10:00' if hm > 780 or not wd else f"Вікно йде до 13:00, рівень {g['L']:.1f}{', уже знято' if g['sw'] is not None else ''}" if hm >= 600 and fresh else 'Вікно 10:00–13:00, дві третини входів до 11:00'
+            put('ger', True, f"Потік 4h вгору. {w}. Угода буває в кожен другий такий день")
+        else: put('ger', False, 'Потік 4h вниз, купівель немає. ' + sleep('ger', 0))
+    else: put('ger', False, 'Котирування з\'являться о 09:00, тоді скажу точно')
+    x = s.x.get('XAU')
+    if x is None: put('day', False, 'Котирувань зараз немає, глянь Пінг', 'Золото')
+    if x is not None:
+        a, p = x.A[-1], x.price; F = s.info.get('day', ([], pd.DataFrame()))[1]; q = []
+        for u in (1, -1):
+            f = F[(F.u == u) & (u * (F.L - p) > 0)] if len(F) else F
+            if len(f): q.append((abs(f.L - p).min() / a, u * p + abs(f.L - p).min(), u))
+        if q:
+            d, L, u = min(q); ch, n = next((c, n) for lo, hi, c, n in S.DAYCH if lo <= d < hi); L = L * u
+            put('day', True, f"Найближчий денний фрактал {'вище' if u > 0 else 'нижче'}: {L:.2f}, до нього {d:.1f} денного ходу. Шанс угоди сьогодні близько {ch}%" + (f", наступна зазвичай через {n} дн" if n else '') + '. Вікна 03–05, 10–14, 15–20')
+        mv, rg = S.week(x)
+        put('ngt', abs(mv) > 1, f"Тиждень рухливий ({mv:+.1f} денного ходу за 5 діб, треба понад 1). О 02:00 перевірю ще 5 умов. Вікно 02:00–05:00, угода буває кожної п'ятої такої ночі" if abs(mv) > 1 else f"Тиждень рівний: {abs(mv):.1f} денного ходу за 5 діб, треба понад 1. " + sleep('ngt', abs(mv)))
+        ok = abs(mv) > S.WK['mv'] and rg > S.WK['rg']; put('wkg', ok, f"За 5 діб {mv:+.1f} денного ходу, розмах {rg:.1f}. Вхід буває в 9 з 10 таких днів, 02:00–22:00" if ok else f"За 5 діб {abs(mv):.1f} денного ходу з 2 потрібних, розмах {rg:.1f} з 4. " + sleep('wkg', min(abs(mv) / 2, rg / 4)))
+        if s.info.get('ath') is not None: d = s.info['ath']; put('ath', d < .5, f"До рекорду {d:.1f} денного ходу. Входи будь-коли в робочі години" if d < .5 else f"До рекорду {d:.0f} денних ходів, треба менше 0,5. " + sleep('ath', d))
+    for m in COINS:
+        x = s.x.get(m)
+        if x is None: put('wkc', False, 'Котирувань зараз немає, глянь Пінг', f"Крипта {m}"); continue
+        mv, rg = S.week(x); ok = abs(mv) > S.WK['mv'] and rg > S.WK['rg']; v = x.vr[-1]
+        put('wkc', ok, f"За 5 діб {mv:+.1f} денного ходу, розмах {rg:.1f}. Вхід буває в 8–9 з 10 таких днів, 02:00–22:00" if ok else f"За 5 діб {abs(mv):.1f} денного ходу з 2 потрібних, розмах {rg:.1f} з 4. " + sleep('wkc', min(abs(mv) / 2, rg / 4)), f"{NAME['wkc']} {m}")
+        ok = bool(v < S.NC['quiet']); put('ncr', ok, f"Місяць тихий ({v:.2f}). Потрібен рух {S.NC['th'] * x.A[-1]:.0f}$ за годину між 02:00 і 10:00, більшість до 06:00. Угода буває кожної третьої тихої ночі" if ok else f"Місяць гучний: {v:.2f}, треба менше 0,9. " + sleep('ncr', v), f"{NAME['ncr']} {m}")
+    t = [f"📡 Стратегії зараз, {now:%d.%m %H:%M}" + ('' if wd else '. Вихідний: входи з понеділка')]
+    t += ['ПРАЦЮЮТЬ'] + A if A else ['Зараз жодна не активна']
+    if Z: t += ['СПЛЯТЬ'] + Z
+    if O: t.append('⬜️ Вимкнені тобою: ' + ', '.join(O))
+    if op: t.append('Відкриті за обліком: ' + '; '.join(f"{title(o)} {P(o['sys'], o['E'], o['m'])}" for o in op))
+    return '\n\n'.join(t + ['Строки взяті з історії: у половині випадків чекати доводилось саме стільки. Це не обіцянка.'])
 
 def panel(st):
     on = sw(st); return dict(text='Натисни, щоб увімкнути або вимкнути:', markup=dict(inline_keyboard=[[dict(text=f"{'✅' if on[k] else '⬜️'} {NAME[k]} · {HOURS[k]}", callback_data='sw:' + k)] for k in DEFAULT]))
@@ -414,7 +564,7 @@ def ping(s, st, asked=None, rtt=None):
     t.append(f"Опитування: щохвилини. За годину {len(T)} перевірок" + (f", найдовша пауза {g.max() / 60:.1f} хв" if len(g) else ''))
     if len(g) and g.max() > 240: bad.append('була довга пауза')
     if m.get('ticks'): a = time.time() - m['ticks'][-1]; t.append(f"Остання перевірка {a:.0f} с тому, тривала {m['dur'][-1]} с (в середньому {np.mean(m['dur']):.1f})")
-    for key, nm in (('XAU', 'Золото'), ('GER', 'GER40')):
+    for key, nm in (('XAU', 'Золото'), ('GER', 'GER40'), ('BTC', 'BTC'), ('ETH', 'ETH')):
         try:
             if s.src[key] == 'biquote': t.append(f"{nm}: джерело biquote з нічними свічками, {s.x[key].price:.1f}, остання свічка {'вчасна' if s.x[key].age < 2 else f'відстає на {s.x[key].age:.0f} хв'}, підгонка до MT5 {-(s.off or 0):+.0f} п")
             elif s.src[key] == 'Deriv': a, p = s.f.tick(key); t.append(f"{nm}: котирування {p:.2f}, вік {a:.0f} с" if a < 600 else f"{nm}: ринок закритий" if a > 1e8 else f"{nm}: котирування стоять {a / 60:.0f} хв (закрито або збій)")
@@ -428,7 +578,7 @@ def ping(s, st, asked=None, rtt=None):
 def replay(s, days=35):
     """signals of the stored candles with their results (night needs minutes and is not here)"""
     on = {}; L = [f'Сигнали за {days} днів на цих котируваннях (без нічної):']; since = np.datetime64(srv([s.now() - pd.Timedelta(days=days)])[0].to_datetime64(), 'ns'); x = s.ctx('XAU', s.candles('XAU', 300), s.candles('XAU', 3600)); g = s.ger_view(); tot = 0
-    for e in sorted(S.day(x, since)[0] + S.ath(x, since)[0] + S.ger(g, since)[0], key=lambda q: q['t']):
+    for e in sorted(S.day(x, since)[0] + S.ath(x, since)[0] + S.ger(g, since)[0] + S.strong_week(x, since, 'XAU', 'wkg'), key=lambda q: q['t']):
         q = g if e['sys'] == 'ger' else x; i = int(np.searchsorted(q.t, e['t'])) + 1; u, d = e['u'], e['d']; lo = u * ((q.l if u > 0 else q.h)[i:] - e['E']) <= -d; hi = u * ((q.h if u > 0 else q.l)[i:] - e['E']) >= S.RR[e['sys']] * d
         a = np.argmax(lo) if lo.any() else 10**9; b = np.argmax(hi) if hi.any() else 10**9; r = None if a == b else -1 if a < b else S.RR[e['sys']]; tot += r or 0
         L.append(f"{ky(pd.Timestamp(e['t']) + pd.Timedelta(minutes=5)):%d.%m %H:%M} {title(e)} {P(e['sys'], e['E'])}, стоп {P(e['sys'], e['E'] - u * d)}: {'ще відкрита' if r is None else f'{r:+d}R'}")
@@ -436,11 +586,11 @@ def replay(s, days=35):
 
 def picture(e, x, prep=False, n=110):
     try:
-        import chart as C, matplotlib.pyplot as plt; y, u, E, d = e['sys'], e['u'], e['E'], e['d']; q = x.all.tail(n).reset_index(drop=True); fig, ax = plt.subplots(figsize=(9.6, 5.6), dpi=105); fig.patch.set_facecolor(C.BG); C._style(ax)
+        import chart as C, matplotlib.pyplot as plt; y, u, E, d, m_ = e['sys'], e['u'], e['E'], e['d'], mk_of(e); q = x.all.tail(n).reset_index(drop=True); fig, ax = plt.subplots(figsize=(9.6, 5.6), dpi=105); fig.patch.set_facecolor(C.BG); C._style(ax)
         ax.yaxis.set_major_formatter(C.matplotlib.ticker.FormatStrFormatter('%.0f')); C._candles(ax, *[q[z].values for z in 'ohlc']); m = len(q); T = E + u * S.RR[y] * d; St = E - u * d; lo, hi = min(q.l.min(), St), max(q.h.max(), St); R = hi - lo; tv = min(max(T, lo - .35 * R), hi + .35 * R)
         lv = e.get('lv'); lv = lv if lv is not None and lo - .4 * R < lv < hi + .4 * R else None; v = [lo, hi, tv] + ([lv] if lv else []); p = (max(v) - min(v)) * .06; ax.set_ylim(min(v) - p, max(v) + p); ax.set_xlim(-1, m + 30); x0 = m - .5 if prep else max(0, int(np.searchsorted(q.t.values, np.datetime64(pd.Timestamp(e['t'])), side='right')) - .5)
-        al = .10 if prep else .20; ax.add_patch(C.Rectangle((x0, min(E, St)), m + 12 - x0, d, fc=C.STOPC, alpha=al, lw=0)); ax.add_patch(C.Rectangle((x0, min(E, tv)), m + 12 - x0, abs(tv - E), fc=C.TARGET, alpha=al * .8, lw=0)); lab = [(E, f"{'≈ ' if prep else ''}вхід {P(y, E)}", C.TXT), (St, f'стоп {P(y, St)}', C.STOPC), (tv, f"ціль {P(y, T)}" + ('' if tv == T else ' ↑' if u > 0 else ' ↓'), C.TARGET)]
-        if lv: ax.hlines(lv, 0, m + 12, color=C.LEVEL, lw=1.6); ax.text(1, lv, f' {P(y, lv)}', color=C.LEVEL, fontsize=9.5, va='bottom')
+        al = .10 if prep else .20; ax.add_patch(C.Rectangle((x0, min(E, St)), m + 12 - x0, d, fc=C.STOPC, alpha=al, lw=0)); ax.add_patch(C.Rectangle((x0, min(E, tv)), m + 12 - x0, abs(tv - E), fc=C.TARGET, alpha=al * .8, lw=0)); lab = [(E, f"{'≈ ' if prep else ''}вхід {P(y, E, m_)}", C.TXT), (St, f'стоп {P(y, St, m_)}', C.STOPC), (tv, f"ціль {P(y, T, m_)}" + ('' if tv == T else ' ↑' if u > 0 else ' ↓'), C.TARGET)]
+        if lv: ax.hlines(lv, 0, m + 12, color=C.LEVEL, lw=1.6); ax.text(1, lv, f' {P(y, lv, m_)}', color=C.LEVEL, fontsize=9.5, va='bottom')
         for a, c in ((E, C.TXT), (St, C.STOPC), (tv, C.TARGET)): ax.hlines(a, x0, m + 12, color=c, lw=1.2, ls='--' if prep else '-')
         C._labels(ax, lab, m + 29.5); k = M.to_kyiv(q.t.values); tk = [i for i in range(m) if k[i].minute == 0 and k[i].hour % 2 == 0]; ax.set_xticks(tk); ax.set_xticklabels([f'{k[i]:%H:%M}' for i in tk])
         fig.text(.02, .965, f"{title(e)}{' · готуйся' if prep else ''} · 5m, час Київ", color=C.TXT, fontsize=12.5, fontweight='bold', va='center'); fig.subplots_adjust(left=.02, right=.93, top=.925, bottom=.06); b = io.BytesIO(); fig.savefig(b, format='png', facecolor=C.BG); plt.close(fig); return b.getvalue()

@@ -1,4 +1,4 @@
-"""Rules of the four systems (gold day 3R, gold near the record high 5R, gold night 8R, GER40 3R), without any network or Telegram code.
+"""Rules of the seven systems (gold day 3R, gold near the record high 5R, gold night 8R, GER40 3R, strong week gold 5R, strong week BTC+ETH 5R, crypto night 3R), without any network or Telegram code.
 All functions look only at closed candles, except the touch of a daily level, which is an order at a known price and may use the forming candle.
 Clock: t = open time in the server clock (New York + 7 h), mk = minute of the Kyiv day at the CLOSE of the candle."""
 import numpy as np, pandas as pd
@@ -6,8 +6,8 @@ import mtf_engine as M
 
 TS = lambda v: np.datetime64(pd.Timestamp(v).to_datetime64(), 'ns')
 ATH0 = 5597.0                                    # record high of gold known when this file was written; a higher price in the data replaces it
-SPREAD = dict(XAU=.65, GER=2.5)                   # the spread of the account; changed with /spread. Candles are bid prices, a purchase pays the spread
-RR = dict(day=3, ath=5, ngt=8, ger=3)
+SPREAD = dict(XAU=.65, GER=2.5, BTC=20., ETH=1.)                   # the spread of the account; changed with /spread. Candles are bid prices, a purchase pays the spread
+RR = dict(day=3, ath=5, ngt=8, ger=3, wkg=5, wkc=5, ncr=3)
 MIN5 = np.timedelta64(5, 'm'); H = np.timedelta64(1, 'h')
 
 def bars(d, tf):
@@ -310,3 +310,97 @@ def night_prep(x, LV4, fx):
     i = x.n - 1; u = 1 if x.price > x.c[max(0, i - 1380)] else -1; cd, wk = night_cond(x, i, x.price, u, LV4, fx, x.t[-1] + MIN5)
     if not wk or sum(cd.values()) < 3: return []
     return [dict(sys='ngt', id='n', u=u, lv=None, E=None, d=None, A=x.A[-1], ch='18%', lead='до 05:00', what=f"ніч підходить: {sum(cd.values())} з 5 умов (" + ', '.join(k for k, v in cd.items() if v) + ')', how='Вхід, коли ціна зробить хибний рух і зламає 1m назад')]
+
+# ---------------------------------------------------------------- strong week (gold, BTC, ETH): 5R
+D5 = 1380                                         # "5 days" of the research: 1380 candles of 5m
+WK = dict(mv=2., rg=4.)                           # move of 5 days in the direction of the trade and the range of 5 days, in day ranges
+def week(x, i=-1, price=None):
+    """-> (move, range) of the last 5 days in day ranges, at the closed candle i"""
+    i = x.n + i if i < 0 else i
+    if i < D5 or not np.isfinite(x.A[i]): return np.nan, np.nan
+    a = i - D5 + 1; return ((x.c[i] if price is None else price) - x.c[i - D5]) / x.A[i], (x.h[a:i + 1].max() - x.l[a:i + 1].min()) / x.A[i]
+
+def side(x, u):
+    """prices as seen by a trade of side u, with the imbalances of the pullback"""
+    h, l, c, o = (x.h, x.l, x.c, x.o) if u > 0 else (-x.l, -x.h, -x.c, -x.o)
+    gap = np.zeros(x.n, bool); gap[2:] = h[2:] < l[:-2]; return h, l, c, o, gap, np.r_[np.nan, np.nan, l[:-2]]
+
+def pullback(v, y):
+    """the pullback that ends at the lowest point of the last 95 minutes and the level whose break ends it: -> (index of the extreme, level) or None.
+    level = the middle imbalance of the last 45 minutes of the fall, without imbalances the high before the extreme"""
+    h, l, c, o, gap, top = v; w = l[y - 18:y + 1]; e = y - int(np.argmin(w[::-1]))
+    if e < 14: return None
+    s0 = e - 9 + int(np.argmax(h[e - 9:e + 1])); g = np.where(gap[s0:e + 1])[0] + s0; g = g[g - 2 >= s0]
+    if len(g): t = np.sort(top[g]); return e, float(t[len(t) // 2])
+    if e - s0 < 3: return None
+    return e, float(h[max(s0, e - 6):e].max())
+
+def strong_week(x, since, m, sys):
+    out = []; a = max(int(np.searchsorted(x.t, since)), D5 + 20); wd = pd.DatetimeIndex(x.dk).dayofweek
+    for u in (1, -1):
+        v = side(x, u); h, l, c, o = v[:4]; done = -1
+        for y in range(a - 20, x.n):
+            if not (c[y] > o[y] and 120 <= x.mk[y] < 1320): continue
+            p = pullback(v, y)
+            if p is None or p[0] == done: continue
+            e, lv = p
+            if not (c[y] > lv and c[y - 1] <= lv): continue
+            done = e
+            if (c[e + 1:y] > lv).any() or y < a or wd[y] > 4 or x.news[y]: continue
+            A = x.A[y]; mv, rg = week(x, y); d = c[y] - l[e] + .02 * A
+            if not (u * mv > WK['mv'] and rg > WK['rg']) or d >= 1.2 * A: continue
+            sp = SPREAD[m] if u > 0 else 0
+            out.append(dict(sys=sys, m=m, typ='W', t=x.t[y], u=u, E=x.c[y] + sp, d=d, A=A, lv=u * lv, lt=x.t[e], why=f"за 5 діб ціна пройшла {u * mv:.1f} денного ходу {'вгору' if u > 0 else 'вниз'}, відкат зламано: 5m закрилась {'вище' if u > 0 else 'нижче'} імбалансу"))
+    return sorted(out, key=lambda q: q['t'])
+
+def strong_week_prep(x, m, sys):
+    mk, dk = clock(x.all, 5)
+    if not 120 <= mk[-1] < 1315 or pd.Timestamp(dk[-1]).dayofweek > 4: return []
+    mv, rg = week(x); u = 1 if mv > 0 else -1
+    if not (abs(mv) > WK['mv'] and rg > WK['rg']): return []
+    v = side(x, u); y = x.n - 1; p = pullback(v, y); A = x.A[-1]
+    if p is None: return []
+    e, lv = p; c, l = v[2], v[1]
+    if (c[e + 1:y + 1] > lv).any() or not 0 <= lv - u * x.price <= .1 * A: return []
+    E = u * lv; d = lv - l[e] + .02 * A
+    if d >= 1.2 * A: return []
+    return [dict(sys=sys, m=m, id=f"w{m}{u}{str(x.t[e])[:16]}", u=u, lv=u * lv, E=E, d=d, A=A, ch=LEAD[sys][0], lead=LEAD[sys][1], what=f"сильний тиждень {'вгору' if u > 0 else 'вниз'}, відкат біля зламу: {u * lv:.{0 if m == 'BTC' else 1 if m == 'ETH' else 2}f}", how=f"Вхід, коли свічка 5m закриється {'вище' if u > 0 else 'нижче'} цього рівня")]
+
+# ---------------------------------------------------------------- crypto night: a one-hour rush in a quiet month, 3R
+NC = dict(th=.35, warn=.25, quiet=.9, stop=.8)
+def crypto_night(x, since, m):
+    r = (x.c - x.lag(12)) / x.A; b = np.abs(r) > NC['th']; new = b & ~np.r_[False, b[:-1]]; wd = np.asarray(pd.DatetimeIndex(x.dk).dayofweek)
+    ok = new & (x.mk >= 120) & (x.mk <= 600) & (x.vr < NC['quiet']) & ~x.news & (wd < 5); out = []; day = set()
+    for y in np.where(ok)[0]:
+        if x.dk[y] in day: continue
+        day.add(x.dk[y])
+        if x.t[y] < since: continue
+        u = 1 if r[y] > 0 else -1; A = x.A[y]
+        out.append(dict(sys='ncr', m=m, typ='N', t=x.t[y], u=u, E=x.c[y] + (SPREAD[m] if u > 0 else 0), d=NC['stop'] * A, A=A, lv=None, lt=x.t[y], why=f"тихий місяць, за годину ціна пройшла {abs(r[y]):.2f} денного ходу {'вгору' if u > 0 else 'вниз'}"))
+    return out
+
+def crypto_night_prep(x, m):
+    mk, dk = clock(x.all, 5); A = x.A[-1]
+    if not 120 <= mk[-1] <= 600 or not x.vr[-1] < NC['quiet'] or x.n < 20 or pd.Timestamp(dk[-1]).dayofweek > 4: return []
+    r = (x.c - x.lag(12)) / x.A; w = (x.dk == dk[-1]) & (x.mk >= 120)
+    if (np.abs(r[w]) > NC['th']).any(): return []
+    q = (x.price - x.c[-12]) / A
+    if abs(q) < NC['warn']: return []
+    u = 1 if q > 0 else -1; E = x.c[-12] + u * NC['th'] * A
+    return [dict(sys='ncr', m=m, id=f'n{m}{u}', u=u, lv=None, E=E, d=NC['stop'] * A, A=A, ch=LEAD['ncr'][0], lead=LEAD['ncr'][1], what=f"нічний ривок набирає силу: {abs(q):.2f} з {NC['th']} денного ходу за годину", how='Вхід, коли свічка 5m закриється за цим порогом')]
+
+# measured on 2022-2026: the share of warnings followed by an entry and the usual time between them
+LEAD = dict(wkg=('73%', 'зазвичай за 30 хв'), wkc=('73%', 'зазвичай за 25 хв'), ncr=('45%', 'зазвичай за 10 хв'))
+WARN = dict(day='справджується 61%, зазвичай за 8 хв до входу', ath='справджується 74%, зазвичай за 25 хв до входу', ngt='о 02:00 на всю ніч, справджується 18%', ger='справджується 63%, зазвичай за 29 хв до входу',
+            wkg='справджується 73%, зазвичай за 30 хв (15–65) до входу; без попередження 7% входів', wkc='справджується 73%, зазвичай за 25 хв (10–50) до входу; без попередження 8% входів', ncr='справджується 45%, зазвичай за 10 хв (5–30) до входу; без попередження 31% входів')
+# how long a sleeping system sleeps on: [state from, to, trading days until it wakes: quarter, half, three quarters of the cases]
+WAKE = dict(wkg=[(0, .25, 15, 31, 55), (.25, .5, 14, 30, 50), (.5, .75, 12, 25, 49), (.75, .9, 3, 20, 48), (.9, 99, 1, 14, 39)],          # state = how much of the condition is there, 1 = all of it
+            wkc=[(0, .25, 8, 17, 32), (.25, .5, 8, 16, 31), (.5, .75, 7, 16, 31), (.75, .9, 4, 12, 25), (.9, 99, 3, 14, 32)],
+            ncr=[(.9, .95, 2, 4, 14), (.95, 1., 4, 13, 45), (1., 1.1, 9, 28, 73), (1.1, 1.25, 13, 34, 76), (1.25, 1.5, 22, 42, 63), (1.5, 99, 28, 37, 48)],          # state = day range of 20 days / of 120 days
+            ath=[(0, 1, 1, 2, 3), (1, 2, 2, 4, 57), (2, 4, 13, 31, 81), (4, 8, 33, 88, 296), (8, 15, 81, 157, 252), (15, 30, 168, 234, 1127), (30, 9999, 531, 808, 1111)],          # state = day ranges to the record high
+            ngt=[(0, .5, 2, 4, 8), (.5, 1., 2, 5, 9), (1., 99, 1, 3, 8)], ger=[(0, 99, 1, 2, 3)])
+DAYCH = [(0, .3, 53, 0), (.3, .6, 28, 2), (.6, 1., 10, 4), (1., 9999, 5, 7)]          # day ranges to the nearest daily fractal at 10:00 -> chance of a trade that day in %, usual number of days to the next trade
+def wake(sys, v):
+    for a, b, q1, q2, q3 in WAKE[sys]:
+        if a <= v < b: return q1, q2, q3
+    return WAKE[sys][-1][2:]
