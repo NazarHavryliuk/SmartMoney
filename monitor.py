@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); os.environ.setdefault('SM_BAS
 import numpy as np, pandas as pd
 import mtf_engine as M
 import gold_ger as G
+import caller as K
 
 PAIRS = {'EURUSD': 'EUR/USD', 'GBPUSD': 'GBP/USD'}
 TRIG = dict(trigger='frac', micro_ttl=18, prom_atr=1.5, f5n=3); CFG5 = dict(M.CFG, devATR=1.5)
@@ -187,52 +188,47 @@ def tg_call(method, data=None, files=None, timeout=40):
     except Exception as e:
         print('telegram', method, 'failed:', repr(e)[:200]); return None
 
-# ---------------------------------------------------------------- a phone call
-# Telegram bots cannot call. The free service CallMeBot (callmebot.com, not a part of Telegram) calls the owner's Telegram; it gets his @username and the name of the signal, nothing else
+# ---------------------------------------------------------------- a phone call: caller.py, from the owner's second account
 CALL_MODES = dict(off='Вимкнено', night='Лише вночі 22:00–09:00', all='Завжди')
 CALL_OFF = ('EURUSD', 'GBPUSD')                                                # no calls on the old pairs unless switched on
 def call_on(st, k): return bool(st.get('callsw', {}).get(k, k not in CALL_OFF))
 def call_panel(st):
-    m = st.get('call', 'off'); u = st.get('tguser')
-    t = '📞 Один дзвінок у Telegram, коли приходить «Вхід». Скинь його або зачекай, другого не буде.\n\n' + (f'Дзвоню на @{u}.\n' if u else 'Спершу зроби собі username у Telegram (Налаштування → Ім\'я користувача) і натисни «📞 Дзвінок» ще раз.\n')
-    t += 'Перед першим разом напиши /start боту @CallMeBot_txtbot, інакше він не має права дзвонити. Потім натисни «Тест».'
+    m = st.get('call', 'all'); u = st.get('tguser'); d = K.load(STORE) if K.ready() else None
+    t = '📞 Один дзвінок у Telegram, коли приходить «Вхід». Дзвонить твій другий акаунт. Скинь або зачекай, другого дзвінка не буде.\n\n'
+    if not K.ready(): t += 'Ще бракує секретів GitHub: TG_API_ID і TG_API_HASH (my.telegram.org), і трьох рядків у monitor.yml.'
+    elif not u: t += 'У головного акаунта немає username. Зроби його (Налаштування → Ім\'я користувача) і натисни «📞 Дзвінок» ще раз.'
+    elif not d: t += 'Лишилось підключити другий акаунт. Відкрий цей чат на комп\'ютері, натисни «Підключити» і відскануй код телефоном з ДРУГОГО акаунта: Налаштування → Пристрої → Підключити пристрій.'
+    else: t += f"Підключено: {d['name']} дзвонить на @{u}."
     row = lambda k, v, cur: [dict(text=('🔘 ' if cur else '⚪️ ') + v, callback_data='cl:' + k)]
-    kb = [row(k, v, m == k) for k, v in CALL_MODES.items()] + [[dict(text=f"{'🔔' if call_on(st, k) else '🔕'} {G.NAME[k]}", callback_data='cs:' + k)] for k in G.SYS + CALL_OFF] + [[dict(text='📞 Тест: подзвони зараз', callback_data='cl:test')]]
+    kb = [row(k, v, m == k) for k, v in CALL_MODES.items()] + [[dict(text=f"{'🔔' if call_on(st, k) else '🔕'} {G.NAME[k]}", callback_data='cs:' + k)] for k in G.SYS + CALL_OFF]
+    if K.ready(): kb += [[dict(text='📞 Тест: подзвони зараз', callback_data='cl:test')], [dict(text='❌ Відключити другий акаунт', callback_data='cl:unlink')]] if d else [[dict(text='🔑 Підключити другий акаунт', callback_data='cl:link')]]
     return t, dict(inline_keyboard=kb)
-WAITS = (15, 20, 30, 40, 50, 60, 60)                                           # seconds between tries while the free service is overloaded: about 7 minutes in all
-def call_once(user, text):
-    """-> (state, answer): ok = the call was made, busy = the service skipped it (so a new try is not a second call), bad = another failure"""
-    import requests, re
-    q = dict(user='@' + user, text=text[:250], lang='en-GB-Standard-B', rpt=1, cc='no')
-    try:
-        try: r = requests.get('https://api.callmebot.com/start.php', params=q, timeout=(15, 150))
-        except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError): r = requests.get('http://api.callmebot.com/start.php', params=q, timeout=(15, 150))      # nothing was sent yet: not a second call
-    except requests.exceptions.ReadTimeout: return 'ok', 'запит прийнято, відповіді не було'
-    except Exception as e: return 'bad', type(e).__name__
-    ans = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', re.sub(r'(?is)<(script|style).*?</\1>', ' ', r.text))).strip(); ans = ans if len(ans) < 700 else '…' + ans[-700:]
-    if re.search(r'flood|too many users|call was skipped', ans, re.I): return 'busy', ans
-    return ('bad' if r.status_code >= 400 or re.search(r'\berror\b|not authori|not allowed|invalid|disabled|denied', ans, re.I) else 'ok'), ans
-def call_now(user, text, test=False):
-    """one call. The service answers when the call is over, so it waits in a thread and does not hold the checks"""
+def in_thread(f):
     import threading
+    th = threading.Thread(target=f); th.start(); return th
+def call_now(user, test=False):
+    """one call, in a thread: the checks go on while the phone rings"""
     def go():
-        n = 1; k, ans = call_once(user, text)
-        if k == 'busy' and test: tg_send('📞 Сервіс перевантажений. Пробую далі, до 7 хвилин.')
-        for w in WAITS:
-            if k != 'busy': break
-            time.sleep(w); n += 1; k, ans = call_once(user, text)
-        print('call:', k, 'tries', n)
-        if k == 'busy': tg_send(f'📞 Не додзвонився: сервіс перевантажений, спроб {n}.')
-        elif k == 'bad': tg_send('📞 Дзвінок, схоже, не пройшов. Відповідь сервісу: ' + ans)
-        elif test: tg_send(f'📞 Подзвонив, спроба {n}. Відповідь сервісу: ' + (ans or 'порожня') + '\nНе задзвонило: Telegram → Конфіденційність → Дзвінки → «Усі».')
-    th = threading.Thread(target=go); th.start(); return th
-SAY = dict(day='Gold, day', ath='Gold, record high', ngt='Gold, night', ger='DAX', wkg='Gold, strong week', wkc='Crypto, strong week', ncr='Crypto, night', eur='Euro dollar', EURUSD='Euro dollar', GBPUSD='Pound dollar')      # the voice is English: it is the voice named in the documentation of the service
+        k, why = K.call(STORE, user); print('call:', k, why if k == 'ok' else '')
+        if k == 'nologin': tg_send('📞 Не подзвонив: другий акаунт не підключений' + (f' ({why})' if why else '') + '. Натисни «📞 Дзвінок» → «Підключити».')
+        elif k == 'bad': tg_send('📞 Дзвінок не пройшов: ' + why)
+        elif test: tg_send('📞 Подзвонив. ' + dict(missed='Ти не відповів.', rejected='Ти скинув, усе працює.', answered='Ти підняв, усе працює.')[why])
+    return in_thread(go)
+def link_now(st):
+    chat = os.environ.get('TG_CHAT'); last = [None]
+    def show(png):
+        old = last[0]; last[0] = None
+        if png:
+            j = tg_call('sendPhoto', data=dict(chat_id=chat, caption='🔑 Відскануй з ДРУГОГО акаунта: Налаштування → Пристрої → Підключити пристрій. Код змінюється кожні 30 секунд. Нікому його не пересилай.', protect_content=True), files=dict(photo=('qr.png', png, 'image/png')), timeout=60); last[0] = ((j or {}).get('result') or {}).get('message_id')
+        if old: tg_call('deleteMessage', data=dict(chat_id=chat, message_id=old))
+    def go():
+        if K.link(STORE, chat, show, tg_send): p = call_panel(st); tg_send('🔑 Другий акаунт підключено.\n\n' + p[0], None, p[1])
+    return in_thread(go)
 def ring(st, key, text, now=None):
     """called once for every new 'Вхід' that may be taken"""
-    m = st.get('call', 'off'); h = pd.Timestamp(now or now_utc()).tz_localize('UTC').tz_convert('Europe/Kiev').hour
-    if m == 'off' or m == 'night' and 9 <= h < 22 or not call_on(st, key) or st.get('paused'): return None
-    if not st.get('tguser'): tg_send('📞 Не можу подзвонити: натисни «📞 Дзвінок», там написано, чого бракує.'); return None
-    return call_now(st['tguser'], f"Trade signal. {SAY.get(key, key)}. Open Telegram.")
+    m = st.get('call', 'all'); h = pd.Timestamp(now or now_utc()).tz_localize('UTC').tz_convert('Europe/Kiev').hour
+    if m == 'off' or m == 'night' and 9 <= h < 22 or not call_on(st, key) or st.get('paused') or not K.ready() or not st.get('tguser') or not K.load(STORE): return None
+    return call_now(st['tguser'])
 
 def tg_send(text, png=None, markup=None, quiet=False):
     """a message to the owner's chat, with the chart when there is one; the buttons stay under the input field"""
@@ -335,12 +331,12 @@ def poll_commands(st, cache, wait=0):
                 k, _, v = str(cb.get('data')).partition(':'); at = dict(chat_id=chat, message_id=q.get('message_id'))
                 if k == 'sw' and v in G.DEFAULT: G.toggle(st, v); note = G.NAME[v] + (': увімкнено' if G.sw(st)[v] else ': вимкнено'); tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(G.panel(st)['markup'])))
                 elif k in ('cl', 'cs'):
-                    if v == 'test':
-                        if st.get('tguser'): call_now(st['tguser'], 'This is a test call from your trading bot.', True); note = 'Дзвоню, зачекай до хвилини'
-                        else: note = 'Спершу зроби username у Telegram'
+                    if v == 'test': note = 'Дзвоню'; call_now(st.get('tguser') or '', True)
+                    elif v == 'link': note = 'Готую код, кілька секунд'; link_now(st)
+                    elif v == 'unlink': note = 'Відключаю'; in_thread(lambda: (K.unlink(STORE), tg_send('🔑 Другий акаунт відключено.')))
                     elif k == 'cl' and v in CALL_MODES: st['call'] = v; note = CALL_MODES[v]
                     elif k == 'cs' and v in G.NAME: st.setdefault('callsw', {})[v] = not call_on(st, v); note = G.NAME[v] + (': дзвоню' if call_on(st, v) else ': без дзвінка')
-                    if v != 'test': tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(call_panel(st)[1])))
+                    if v not in ('test', 'link', 'unlink'): tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(call_panel(st)[1])))
                 elif k == 'no': had = len(st.get('open', [])); st['open'] = [o for o in st.get('open', []) if o['id'] != v]; note = 'Прибрав з обліку' if len(st['open']) < had else 'Її вже немає в обліку'; tg_call('editMessageReplyMarkup', data=dict(at, reply_markup=json.dumps(dict(inline_keyboard=[]))))
                 n += 1
             tg_call('answerCallbackQuery', data=dict(callback_query_id=cb.get('id'), text=note)); continue
@@ -367,7 +363,7 @@ def hello(gg, st):
             x = gg.ger_view(); gg.info['ger'] = G.S.ger(x, x.t[-1] - np.timedelta64(20, 'h'))[1]
     except Exception as e: err.append(repr(e)[:200])
     tg_send('✅ Бот запущено, працюю постійно.'); tg_send(G.active(gg, st)); tg_send(G.ping(gg, st))
-    if st.get('call', 'off') == 'off': tg_send('📞 Дзвінок на вхід поки вимкнено. Натисни «📞 Дзвінок», щоб налаштувати.')
+    if st.get('call', 'all') != 'off' and not (K.ready() and K.load(STORE)): tg_send('📞 Дзвінок на вхід ще не підключений. Натисни «📞 Дзвінок»: там написано, чого бракує.')
     if err: tg_send('Є проблеми:\n' + '\n'.join(err))
 
 def one_pass(key, st, now, want_brief=None):

@@ -3,3 +3,7 @@ pandas
 requests
 matplotlib
 websocket-client
+telethon
+qrcode
+pillow
+cryptography
