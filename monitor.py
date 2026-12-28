@@ -339,8 +339,10 @@ def main():
         cache.update(one_pass(key, st, now_utc(), want_brief=True)); tg_send(G.ping(gg, st)); tg_send('Монітор працює: дані отримано, двигун порахував. Далі повідомлення приходитимуть самі. Кнопки внизу чату; «Довідка» пояснює, що є що.')
         poll_commands(st, cache); return
     t_end = time.time() + a.loop * 60; fx = -1
-    def report(e, now):                                                      # an error is told once an hour
+    row = [0]; fxe = 0
+    def report(e, now):                                                      # a lost connection for a moment is not news: told after 5 bad checks in a row, once an hour
         print('error:', e)
+        if row[0] < 5: return
         if st.get('err') != f'{now:%Y%m%d%H}': tg_send('Монітор: помилка ' + str(e)[:300]); st['err'] = f'{now:%Y%m%d%H}'
     try:
         if os.environ.get('HELLO') == 'true': hello(gg, st)
@@ -350,13 +352,15 @@ def main():
             now = now_utc()
             if work_hours(now):
                 try:                                                         # gold and GER40: every minute
-                    for e in gg.check(st, tg_send): report(e, now)
-                except Exception as e: report(repr(e), now)
+                    er = gg.check(st, tg_send); row[0] = row[0] + 1 if er else 0
+                    for e in er: report(e, now)
+                except Exception as e: row[0] += 1; report(repr(e), now)
             save_state(st)
             if trading_hours(now) and any(G.sw(st)[p] for p in PAIRS) and int(time.time() - 15) // 300 != fx:       # EURUSD, GBPUSD: after every 5m candle
                 fx = int(time.time() - 15) // 300
                 try: cache.update(one_pass(key, st, now_utc()))
-                except Exception as e: report(repr(e), now)
+                except Exception as e: fxe += 1; row[0] = 5 if fxe >= 3 else row[0]; report(repr(e), now)
+                else: fxe = 0
                 save_state(st)
             nxt = (int(time.time()) // 60 + 1) * 60 + 8                      # 8 seconds after the minute closes
             if nxt > t_end: break

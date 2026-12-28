@@ -115,9 +115,9 @@ def clean(t, p, thr, now):
 def ger_src(): return 'Deriv'
 
 class GG:
-    DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 1.6}
+    DAYS = {('XAU', 300): 75, ('XAU', 3600): 330, ('GER', 300): 50, ('XAU', 60): 3.6}
     def __init__(s, store, feed=None, now=now_utc, pause=5.5):
-        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0; s.fix = {}; s.bad = {}; s.off = None; s.why = ''
+        s.store, s.f, s.now, s.pause = store, feed or Feed(), now, pause; s.mem = {}; s.x = {}; s.info = {}; s.boot = time.time(); s.src = {'XAU': 'Deriv', 'GER': ger_src()}; s.tw = 0; s.fix = {}; s.bad = {}; s.why = ''; s.off = None
     # ---- candles
     def path(s, key, g): return os.path.join(s.store, f"{key}_{STEP[g]}_{'Deriv' if key == 'GER' else 'x'}.csv")
     def page(s, key, g, start, end=None):
@@ -140,7 +140,7 @@ class GG:
         new = s.page(key, g, a); 
         if len(new):
             n = 0
-            while new.u.iloc[0] > a + pd.Timedelta(days=4 if a == start else 0, seconds=2 * g) and n < 45:
+            while new.u.iloc[0] > a + pd.Timedelta(days=0 if a != start else 4 if days > 20 else 2.6, seconds=2 * g) and n < 45:
                 time.sleep(s.pause); more = s.page(key, g, a, new.u.iloc[0] - pd.Timedelta(seconds=1)); more = more[more.u < new.u.iloc[0]]; n += 1
                 if not len(more): break
                 new = pd.concat([more, new], ignore_index=True)
@@ -203,8 +203,15 @@ class GG:
             if s.mem.get(('GER', 300)) is None: raise
             dv = s.mem['GER', 300].rename(columns={'u': 't'}); dv['t'] = srv(s.mem['GER', 300].u.values)
         try:
-            b5 = s.keep(300); f = f'{s.now():%Y%m%d%H}'
-            if s.info.get('b1') != f: s.keep(3600); s.info['b1'] = f
+            try: b5 = s.keep(300)
+            except Exception:                                                  # one failed request is not an outage: the stored candles are good for 10 minutes
+                b5 = s.mem.get(('GERb', 300))
+                if b5 is None or not len(b5): raise
+            f = f'{s.now():%Y%m%d%H}'
+            if s.info.get('b1') != f:
+                try: s.keep(3600); s.info['b1'] = f
+                except Exception:
+                    if s.mem.get(('GERb', 3600)) is None: raise
             b1 = s.mem['GERb', 3600]; age = (s.now() - b5.u.iloc[-1]).total_seconds() / 60
             if age > 12: raise RuntimeError(f'biquote is {age:.0f} min late')
         except Exception as e:
@@ -212,6 +219,9 @@ class GG:
             try:
                 if s.repair('GER', x): x = s.ctx('GER', s.fixed('GER', 300, dv))
             except Exception as e: s.f.note('Deriv', time.time(), 'тики: ' + repr(e)[:80])
+            q = s.fix.get('flow')                                              # the 4h flow and the day range known from the full candles are better than those of the day hours
+            if q and 0 <= (x.t[-1] - np.datetime64(q[0])) / S.H < 12:
+                w = x.t > np.datetime64(q[0]); f4 = S.flow4(x); x.F4 = np.where(w | (x.t >= np.datetime64(q[0]) - np.timedelta64(4, 'h')), q[1], f4); x.A = np.where(x.t >= np.datetime64(q[0]) - np.timedelta64(12, 'h'), q[2], x.A)
             return x
         s.src['GER'] = 'biquote'
         def mv(d):
@@ -233,7 +243,8 @@ class GG:
         i = np.searchsorted(r_.index.values.astype('datetime64[ns]'), x.dk) - 1; x.A = np.where(i >= 0, r_.values[np.maximum(i, 0)], np.nan)
         y = type('F', (), {})(); y.d = pd.concat([dv[dv.t < a1], b1[b1.t < a5], b5], ignore_index=True)[['t', 'o', 'h', 'l', 'c']]
         if len(x.d) < len(x.all): y.d = y.d.iloc[:-1]
-        y.t = y.d.t.values.astype('datetime64[ns]'); y.n = len(y.d); x.F4 = S.flow4(y)[np.maximum(np.searchsorted(y.t, x.t, side='right') - 1, 0)]; return x
+        y.t = y.d.t.values.astype('datetime64[ns]'); y.n = len(y.d); x.F4 = S.flow4(y)[np.maximum(np.searchsorted(y.t, x.t, side='right') - 1, 0)]
+        s.fix['flow'] = [str(x.t[-1]), float(x.F4[-1]), float(x.A[-1])]; return x
     def view(s, key, h1=None):
         if key == 'GER': return s.ger_view()
         d = s.candles(key, 300); x = s.ctx(key, s.fixed(key, 300, d), h1)
@@ -261,7 +272,7 @@ class GG:
                 if on['day']: e, K, F = S.day(x, since); E += e; Pz += S.day_prep(x, K, F); s.info['day'] = (K, F)
                 if on['ath']: e, Z, q = S.ath(x, since); E += e; Pz += S.ath_prep(x, Z); s.info['ath'] = q
                 if on['ngt'] and 110 <= hm <= 302:
-                    fx = {p: s.candles(p, 300, 9) for p in ('EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF')} if s.info.get('fxt', '') != f'{now:%Y%m%d%H}{now.minute // 30}' else s.info['fx']
+                    fx = {p: s.candles(p, 300, 12) for p in ('EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF')} if s.info.get('fxt', '') != f'{now:%Y%m%d%H}{now.minute // 30}' else s.info['fx']
                     s.info['fx'] = fx; s.info['fxt'] = f'{now:%Y%m%d%H}{now.minute // 30}'; m1 = s.fixed('XAU', 60, s.candles('XAU', 60)); t = srv([now])[0]; m1 = m1[m1.t + pd.Timedelta(minutes=1) <= t].tail(720)
                     LV = {tf: S.levels(x.mix, tf) for tf in ('1h', '4h', '1D')}; E += S.night(x, m1, fx, since, LV); Pz += S.night_prep(x, LV['4h'], fx)
             except Exception as e: err.append('Золото: ' + repr(e)[:160])
@@ -274,9 +285,13 @@ class GG:
         for key, (t0, hold) in s.bad.items():
             for o in list(op):
                 if o['m'] == key and t0 <= pd.Timestamp(o['t']) <= t0 + pd.Timedelta(minutes=40) and o['id'] not in alive:
-                    op.remove(o); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. Сигнал з'явився через хибне котирування джерела, на ринку такої ціни не було. Якщо ти вже відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
+                    op.remove(o); st.pop('gday', None); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. Сигнал з'явився через хибне котирування джерела, на ринку такої ціни не було. Якщо ти вже відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
             for q in [q for q in sent if q.startswith('P' + today) and (q[len(today) + 1] == 'g') == (key == 'GER')]:           # a true touch later must be announced again
                 if q[1:] in pr and q[1:] not in {f"{today}{p['id']}" for p in Pz}: sent.remove(q)
+        if s.src['GER'] == 'biquote' and on['ger'] and s.x.get('GER') is not None and not any(q.startswith('GER40') for q in err):      # a GER40 entry given by the weaker source: the main one must know it too
+            for o in list(op):
+                if o['sys'] == 'ger' and o.get('src') != 'biquote' and f"{ky(o['t']):%Y%m%d}" == today and not any(e['sys'] == 'ger' and abs((pd.Timestamp(e['t']) - pd.Timestamp(o['t'])).total_seconds()) <= 2400 for e in E):
+                    op.remove(o); st.pop('gday', None); say(f"↩️ Скасовано: {title(o)} від {o['hm']}. На повних котируваннях цього сигналу немає, я прибрав його з обліку. Якщо ти відкрив цю угоду, перевір її в MT5 сам.", None, None, False)
         for o in list(op):                                                     # the open ones: stop or target
             x = s.x.get(o['m'])
             if x is None: continue
@@ -292,6 +307,7 @@ class GG:
         for e in E:
             step = 1 if e['sys'] == 'ngt' else 0 if e.get('typ') == 'A' else 5; tc = pd.Timestamp(e['t']) + pd.Timedelta(minutes=step); eid = eid_of(e)
             if eid in sent: continue
+            if e['sys'] == 'ger' and st.get('gday') == f'{ky(tc):%Y%m%d}': sent.append(eid); continue
             if e['sys'] == 'ngt' and any(abs((tc - pd.Timestamp(q)).total_seconds()) < 1800 for q in [st.get('lastn', '2000-01-01')]): continue
             if e['sys'] == 'ath' and any(o['sys'] == 'ath' for o in op): sent.append(eid); continue
             late = (now - tc).total_seconds() / 60 - (5 if e.get('typ') == 'A' else 0); sent.append(eid)
@@ -301,10 +317,11 @@ class GG:
             elif on['stop2'] and st.get('stops', {}).get(today, 0) >= 2: skip = 'сьогодні вже 2 стопи'
             for k in [k for k, p in pr.items() if p['sys'] == e['sys']]: pr.pop(k)
             if e['sys'] == 'ngt': st['lastn'] = str(tc)
+            if e['sys'] == 'ger': st['gday'] = f'{ky(tc):%Y%m%d}'
             mk = None
             if not skip:
                 fr = tc if step else tc + pd.Timedelta(minutes=5); fr = fr.ceil('5min') if e['sys'] == 'ngt' else fr
-                op.append(dict(id=eid, sys=e['sys'], m=e['m'], u=u, E=e['E'], S=e['S'], T=e['T'], t=str(tc), hm=HM(now if e.get('typ') == 'A' else tc), **{'from': str(fr)})); mk = dict(inline_keyboard=[[dict(text='Не брав цю угоду', callback_data='no:' + eid)]])
+                op.append(dict(id=eid, src=s.src[e['m']], sys=e['sys'], m=e['m'], u=u, E=e['E'], S=e['S'], T=e['T'], t=str(tc), hm=HM(now if e.get('typ') == 'A' else tc), **{'from': str(fr)})); mk = dict(inline_keyboard=[[dict(text='Не брав цю угоду', callback_data='no:' + eid)]])
             say(entry_text(e, x, late, skip, st, s), picture(e, x), mk, False)
         cur = {f"{today}{p['id']}": p for p in Pz}
         for k, p in list(pr.items()):                                          # a zone that no longer works
