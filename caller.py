@@ -63,25 +63,35 @@ async def _call(store, user):
 
 async def _link(store, owner, show, tell):
     """show(png) -> shows a new code instead of the old one, show(None) removes it"""
-    import qrcode
-    from telethon import errors
-    c = _client(); ok = False
+    import qrcode, datetime
+    from telethon import errors, events
+    from telethon.tl import functions as F, types as T
+    c = _client(); ok = False; seen = asyncio.Event(); loop = asyncio.get_running_loop()
+    async def upd(_): seen.set()
+    ask = F.auth.ExportLoginTokenRequest(api_id=int(os.environ['TG_API_ID']), api_hash=os.environ['TG_API_HASH'].strip(), except_ids=[])
     try:
-        await c.connect(); qr = await c.qr_login()
-        for n in range(QRS):
-            b = io.BytesIO(); qrcode.make(qr.url, box_size=9, border=4).save(b, format='PNG'); show(b.getvalue())
-            try: await qr.wait(); ok = True; break
-            except asyncio.TimeoutError:
-                if n < QRS - 1: await qr.recreate()
+        await c.connect(); c.add_event_handler(upd, events.Raw(T.UpdateLoginToken)); old = None; n = 0
+        while n < QRS + 1:
+            try:                                 # the same request gives a new code, or says that the last one was accepted: so the login is noticed even when the update was lost
+                r = await c(ask); print('link:', type(r).__name__)
+                if isinstance(r, T.auth.LoginTokenMigrateTo): await c._switch_dc(r.dc_id); r = await c(F.auth.ImportLoginTokenRequest(r.token)); print('link:', type(r).__name__)
+                if isinstance(r, T.auth.LoginTokenSuccess): ok = True; break
             except errors.SessionPasswordNeededError:
                 w = os.environ.get('TG2_PASS', '')
-                if not w: tell('🔑 На другому акаунті стоїть хмарний пароль. Додай його в секрети GitHub як TG2_PASS (у чат не пиши), перезапусти бота і підключи ще раз.'); return False
+                if not w: tell('🔑 Код прийнято, але на другому акаунті стоїть хмарний пароль. Додай його в секрети GitHub як TG2_PASS (у чат не пиши), перезапусти бота і підключи ще раз.'); return False
                 await c.sign_in(password=w); ok = True; break
+            if n == QRS: break
+            if r.token != old:
+                old = r.token; n += 1; b = io.BytesIO(); qrcode.make('tg://login?token=' + base64.urlsafe_b64encode(r.token).decode().rstrip('='), box_size=9, border=4).save(b, format='PNG'); await loop.run_in_executor(None, show, b.getvalue())
+            left = (r.expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds(); seen.clear()
+            try: await asyncio.wait_for(seen.wait(), min(35, max(2, left)))
+            except asyncio.TimeoutError: pass
         if not ok: tell('🔑 Код не відсканували. Натисни «Підключити» ще раз.'); return False
         u = await c.get_me()
         if str(u.id) == str(owner): await c.log_out(); tell('🔑 Ти відсканував код з головного акаунта, а він не може дзвонити сам собі. Я з нього вийшов. Відскануй з другого.'); return False
         _save(store, dict(s=c.session.save(), name=u.username or u.first_name or 'другий акаунт')); return True
     except errors.PasswordHashInvalidError: tell('🔑 TG2_PASS не підійшов. Виправ секрет і перезапусти бота.'); return False
+    except errors.PhoneNumberUnoccupiedError: tell('🔑 Такого акаунта немає.'); return False
     except errors.RPCError as e: tell(f'🔑 Telegram відмовив: {type(e).__name__}. ' + ('Перевір TG_API_ID і TG_API_HASH.' if 'ApiId' in type(e).__name__ else '')); return False
     finally:
         show(None); await c.disconnect()
@@ -97,7 +107,7 @@ def call(store, user):
 def link(store, owner, show, tell):
     if not LOCK.acquire(blocking=False): tell('🔑 Зачекай, другий акаунт зараз зайнятий.'); return False
     try: return _run(_link(store, owner, show, tell), 40 * QRS)
-    except Exception as e: tell('🔑 Не вийшло: ' + type(e).__name__); return False
+    except Exception as e: tell('🔑 Не вийшло: ' + type(e).__name__ + '. Спробуй ще раз; якщо повториться, скинь мені цей рядок.'); return False
     finally: LOCK.release()
 def unlink(store):
     """ends the login in Telegram and removes the file"""
