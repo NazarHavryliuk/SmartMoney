@@ -8,10 +8,10 @@ import strat as S, mtf_engine as M
 
 SYS = ('day', 'ath', 'ngt', 'ger', 'wkg', 'wkc', 'ncr', 'eur'); COINS = ('BTC', 'ETH')
 CORE = ('day', 'ath', 'ngt', 'ger')                # these share the limit of two open trades; the strong week and the crypto night have places of their own
-HALF = dict(ncr=.5, eur=.5)                                # part of /risk used by the system
-NAME = dict(day='Золото, денна', ath='Золото біля максимуму', ngt='Золото, ніч', ger='GER40', wkg='Золото, сильний тиждень', wkc='Крипта, сильний тиждень', ncr='Крипта, нічний ривок', eur='EURUSD, хибний пробій', EURUSD='EURUSD, стара (зняття 1h)', GBPUSD='GBPUSD, стара (зняття 1h)', prep='Попередження «Готуйся»', stop2='Не більше 2 стопів на день')
-HOURS = dict(day='03–05, 10–14, 15–20, ціль 3R', ath='ціль 5R', ngt='02–05, ціль 8R', ger='10–13, ціль 3R', wkg='02–22, 5R', wkc='BTC і ETH, 02–22, 5R', ncr='BTC і ETH, 02–10, 3R, пів ризику', eur='02–10, 3R, пів ризику', EURUSD='10–14, 15–20', GBPUSD='10–14, 15–20', prep='усі стратегії', stop2='після двох сигнали з позначкою «пропустити»')
-DEFAULT = dict(day=True, ath=True, ngt=True, ger=True, wkg=True, wkc=True, ncr=True, eur=True, EURUSD=True, GBPUSD=True, prep=True, stop2=False)
+GERMIN = .1; HALF = dict(ncr=.5, eur=.5)                                # part of /risk used by the system
+NAME = dict(day='Золото, денна', ath='Золото біля максимуму', ngt='Золото, ніч', ger='GER40', wkg='Золото, сильний тиждень', wkc='Крипта, сильний тиждень', ncr='Крипта, нічний ривок', eur='EURUSD, хибний пробій', EURUSD='EURUSD, стара (зняття 1h)', GBPUSD='GBPUSD, стара (зняття 1h)', prep='Попередження «Готуйся»', stop2='Не більше 2 стопів на день', minst='GER40: стоп не менше 0,1 денного ходу')
+HOURS = dict(day='03–05, 10–14, 15–20, ціль 3R', ath='ціль 5R', ngt='02–05, ціль 8R', ger='10–13, ціль 3R', wkg='02–22, 5R', wkc='BTC і ETH, 02–22, 5R', ncr='BTC і ETH, 02–10, 3R, пів ризику', eur='02–10, 3R, пів ризику', EURUSD='10–14, 15–20', GBPUSD='10–14, 15–20', prep='усі стратегії', stop2='після двох сигнали з позначкою «пропустити»', minst='зазвичай це 25–50 п')
+DEFAULT = dict(day=True, ath=True, ngt=True, ger=True, wkg=True, wkc=True, ncr=True, eur=True, EURUSD=True, GBPUSD=True, prep=True, stop2=False, minst=True)
 SYM = dict(XAU='frxXAUUSD', GER='OTC_GDAXI', BTC='cryBTCUSD', ETH='cryETHUSD', EUR='frxEURUSD', EURUSD='frxEURUSD', GBPUSD='frxGBPUSD', USDJPY='frxUSDJPY', USDCHF='frxUSDCHF')
 URL = 'wss://api.derivws.com/trading/v1/options/ws/public'
 FRESH = 25; MAXOPEN = 2; STEP = {60: 'm1', 300: 'm5', 3600: 'h1'}
@@ -104,7 +104,7 @@ class Feed:
         t0 = time.time(); ms = lambda t: int(pd.Timestamp(t).timestamp() * 1000); a, z, out = ms(start), ms(end if end is not None else now_utc()), []
         try:
             while a < z and len(out) < 12000:
-                q = requests.get('https://data-api.binance.vision/api/v3/klines', params=dict(symbol=key + 'USDT', interval={300: '5m', 3600: '1h'}[g], startTime=a, endTime=z, limit=1000), timeout=15)
+                q = requests.get('https://data-api.binance.vision/api/v3/klines', params=dict(symbol=key + 'USDT', interval={60: '1m', 300: '5m', 3600: '1h'}[g], startTime=a, endTime=z, limit=1000), timeout=15)
                 if q.status_code != 200: raise RuntimeError(f'{q.status_code} {q.text[:80]}')
                 q = q.json(); out += q
                 if len(q) < 1000: break
@@ -169,6 +169,31 @@ class GG:
             if key != 'XAU' or not os.environ.get('TWELVE_KEY') or (g != 300 and end is None and time.time() - s.tw < 50): raise
             if time.time() - s.tw < (0 if end is not None else 280) and g == 300: raise            # the free plan has 800 requests a day
             s.tw = time.time(); r = s.f.twelve(g, start, end); s.src['XAU'] = 'Twelve Data'; return r
+    def pic(s, e, prep=False):
+        """the picture of a warning, an entry or an open trade on 1m candles; 5m when the 1m ones cannot be had or do not agree with the price of the strategy"""
+        m = mk_of(e); x = s.x.get(m)
+        if x is None: return None
+        q = None
+        try:
+            now = s.now(); a = now - pd.Timedelta(minutes=150)
+            if not prep and e.get('t') is not None: a = max(min(a, pd.Timestamp(M.to_utc([pd.Timestamp(e['t'])])[0]).tz_localize(None) - pd.Timedelta(minutes=60)), now - pd.Timedelta(minutes=300))
+            d = s.page(m, 60, a); d = d[d.u >= a]
+            if len(d) >= 30 and (now - d.u.iloc[-1]).total_seconds() < 400 and abs(d.c.iloc[-1] - x.price) < .12 * x.A[-1]: q = d.rename(columns={'u': 't'}).reset_index(drop=True); q['t'] = srv(d.u.values)
+        except Exception as er: print('1m:', repr(er)[:120])
+        return picture(e, x, prep, q)
+    def now_pics(s, st):
+        """[(text, picture)] for every open trade and every warning that is still waiting"""
+        out = []
+        for o in st.get('open', []):
+            x = s.x.get(o['m'])
+            if x is None: continue
+            d = abs(o['E'] - o['S']); r = o['u'] * (x.price - o['E']) / d; y = o['sys']
+            out.append((f"📊 {title(o)}, відкрита о {o['hm']}\nВхід {P(y, o['E'], o['m'])}, стоп {P(y, o['S'], o['m'])}, ціль {P(y, o['T'], o['m'])}\nЦіна {P(y, x.price, o['m'])}, зараз {r:+.1f}R", s.pic(dict(o, d=d))))
+        for p in st.get('prep', {}).values():
+            x = s.x.get(p['m']); y = p['sys']
+            if x is None or p.get('E') is None or p.get('d') is None: continue
+            out.append((f"📊 {title(p)}, входу ще немає\nОрієнтовно вхід {P(y, p['E'], p['m'])}, стоп {P(y, p['E'] - p['u'] * p['d'], p['m'])}, ціль {P(y, p['E'] + p['u'] * S.RR[y] * p['d'], p['m'])}\nЦіна {P(y, x.price, p['m'])}", s.pic(p, True)))
+        return out
     def candles(s, key, g, days=None):
         """stored candles + the newest ones; missing history is loaded page by page. Server clock, the last candle may be forming"""
         days = days or s.DAYS[key, g]; now = s.now(); start = now - pd.Timedelta(days=days); f = s.path(key, g); d = s.mem.get((key, g))
@@ -390,7 +415,7 @@ class GG:
             if e['sys'] in ('ath', 'wkg', 'wkc', 'eur') and any(o['sys'] == e['sys'] for o in op) or e['sys'] == 'ncr' and any(o['sys'] == 'ncr' and o['m'] == e['m'] for o in op): sent.append(eid); continue
             late = (now - tc).total_seconds() / 60 - (5 if e.get('typ') == 'A' else 0); sent.append(eid)
             if late > FRESH: continue
-            e['m'] = mk_of(e); x = s.x[e['m']]; u, d = e['u'], e['d']; e['S'] = e['E'] - u * d; e['T'] = e['E'] + u * S.RR[e['sys']] * d; skip = ''
+            e['m'] = mk_of(e); x = s.x[e['m']]; small = e['sys'] == 'ger' and on['minst'] and e['d'] < GERMIN * e['A']; e['d'], e['why'] = (GERMIN * e['A'], e['why'] + '. Стоп збільшено до мінімального') if small else (e['d'], e['why']); u, d = e['u'], e['d']; e['S'] = e['E'] - u * d; e['T'] = e['E'] + u * S.RR[e['sys']] * d; skip = ''
             if e['sys'] in CORE and sum(o['sys'] in CORE for o in op) >= MAXOPEN: skip = 'вже відкрито 2 угоди'
             elif on['stop2'] and st.get('stops', {}).get(today, 0) >= 2: skip = 'сьогодні вже 2 стопи'
             for k in [k for k, p in pr.items() if p['sys'] == e['sys'] and mk_of(p) == e['m']]: pr.pop(k)
@@ -400,7 +425,7 @@ class GG:
             if not skip:
                 fr = tc if step else tc + pd.Timedelta(minutes=5); fr = fr.ceil('5min') if e['sys'] == 'ngt' else fr
                 op.append(dict(id=eid, src=s.src[e['m']], sys=e['sys'], m=e['m'], u=u, E=e['E'], S=e['S'], T=e['T'], t=str(tc), hm=HM(now if e.get('typ') == 'A' else tc), **{'from': str(fr)})); mk = dict(inline_keyboard=[[dict(text='Не брав цю угоду', callback_data='no:' + eid)]])
-            say(entry_text(e, x, late, skip, st, s), picture(e, x), mk, False)
+            say(entry_text(e, x, late, skip, st, s), s.pic(e), mk, False)
             if s.ring and not quiet and not skip and not past(e, x):
                 try: s.ring(st, e['sys'], f"Сигнал на вхід. {title(e)}")
                 except Exception as er: err.append('Дзвінок: ' + repr(er)[:120])
@@ -432,8 +457,8 @@ class GG:
                     st['last' + p['sys']] = str(now)
                 if p['sys'] == 'ath' and (now - pd.Timestamp(st.get('lasta', '2000-01-01'))).total_seconds() < 3600: continue      # near the record zones follow one another: one an hour is enough
                 if p['sys'] == 'ath': st['lasta'] = str(now)
-                sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A') else p[q] for q in ('sys', 'u', 'lv', 'A')}; pr[k]['m'] = mk_of(p)
-                say(prep_text(p, s, st), None if p['E'] is None else picture(p, s.x[mk_of(p)], True), None, p['sys'] == 'ngt')
+                sent.append('P' + k); pr[k] = {q: (float(p[q]) if p[q] is not None else None) if q in ('lv', 'A', 'E', 'd') else p[q] for q in ('sys', 'u', 'lv', 'A', 'E', 'd')}; pr[k]['m'] = mk_of(p)
+                say(prep_text(p, s, st), None if p['E'] is None else s.pic(p, True), None, p['sys'] == 'ngt')
         m = st.setdefault('m', {}); m['ticks'] = (m.get('ticks', []) + [int(time.time())])[-1500:]; m['dur'] = (m.get('dur', []) + [round(time.time() - T0, 1)])[-120:]
         if err: m['err'] = (m.get('err', []) + [f'{ky(now):%d.%m %H:%M} {q}' for q in err])[-30:]
         return err
@@ -442,15 +467,17 @@ class GG:
 def P(sys, x, m=None): return f'{x:.5f}' if m == 'EUR' or sys == 'eur' else f'{x:.0f}' if m == 'BTC' else f'{x:.1f}' if sys == 'ger' or m == 'ETH' else f'{x:.2f}'
 def title(e): return NAME[e['sys']] + (' ' + e['m'] if e.get('m') in COINS else '') + ', ' + ('купівля' if e['u'] > 0 else 'продаж')
 COMM = 5.                                       # commission of the account, $ per lot on gold and currencies (none on indices)
+GERLOT = 25                                      # euro a point in 1 lot of GER40, measured in the owner's MT5 on 29.12.2026: 1 lot, 9.87 points = 263.38 $. Gold 100 oz, BTC and ETH 1 coin, EURUSD and GBPUSD 10 $ a pip: the same way
+def gerlot(st): v = float(st.get('gerlot') or 0); return v if v > 0 and v != 1 else GERLOT             # 1 was the wrong guess of the older versions
 def lots(st, sys, d, s=None, m=None, price=0.):
     """-> (volume, loss at the stop in $): rounded DOWN, so that the stop with the commission costs no more than /risk (100 $ at first).
     d = distance to the stop: $ for gold, points for GER40, pips for EURUSD and GBPUSD"""
     usd = float(st.get('usd', 100)) * HALF.get(sys, 1); step = .01
-    if sys == 'ger':                                                         # 1 lot = 1 euro a point, unless /gerlot says otherwise
+    if sys == 'ger':                                                         # euro a point in 1 lot: it differs between brokers (1 to 25), so only the owner's own number counts: /gerlot
         if s is not None and time.time() - st.get('eurt', 0) > 3600:
             try: a, p = s.f.tick('EURUSD'); st['eur'] = p if p > .5 else st.get('eur', 1.2); st['eurt'] = time.time()
             except Exception: pass
-        one = d * float(st.get('gerlot', 1)) * float(st.get('eur', 1.2)); step = .1
+        one = d * gerlot(st) * float(st.get('eur', 1.2))
     elif m in COINS: one = (d + .0004 * price) * float(st.get('coinlot', {}).get(m, 1))          # 1 lot = 1 coin unless /coinlot says otherwise; commission 0.04% of the price
     elif sys == 'eur': one = d * 1e5 + COMM                                    # 1 lot = 100 000 euro: 10 $ a pip
     elif sys in ('EURUSD', 'GBPUSD'): one = d * 10 + COMM
@@ -459,7 +486,7 @@ def lots(st, sys, d, s=None, m=None, price=0.):
 def volume(st, e, s=None, about=''):
     m = mk_of(e); v, loss = lots(st, e['sys'], e['d'], s, m, e['E']); usd = float(st.get('usd', 100)) * HALF.get(e['sys'], 1); half = ', половинний ризик' if e['sys'] in HALF else ''
     if v <= 0: return f"📦 Лот: навіть найменший обсяг дасть більше {usd:.0f}$ збитку, пропусти"
-    return f"📦 Лот: {about}{v:.1f}" + f" (на стопі −{loss:.0f}$)" if e['sys'] == 'ger' else f"📦 Лот: {about}{v:.2f} (на стопі −{loss:.0f}$){half}" + ('\nЛот рахую як 1 лот = 1 монета, звір у MT5' if m in COINS and not st.get('coinlot') and not about else '')
+    return f"📦 Лот: {about}{v:.2f} (на стопі −{loss:.0f}$){half}" 
 def warn(e, x, s):
     w = ''
     if x.age > 7: w += f"\n⚠️ Котирування відстають на {x.age:.0f} хв, звір ціну в MT5"
@@ -607,14 +634,28 @@ def replay(s, days=35):
         L.append(f"{ky(pd.Timestamp(e['t']) + pd.Timedelta(minutes=5)):%d.%m %H:%M} {title(e)} {P(e['sys'], e['E'])}, стоп {P(e['sys'], e['E'] - u * d)}: {'ще відкрита' if r is None else f'{r:+d}R'}")
     return '\n'.join(L + [f'Разом {tot:+d}R'])
 
-def picture(e, x, prep=False, n=110):
+def picture(e, x, prep=False, q=None):
+    """above: 1m candles close up with the position (what does not fit is shown by an arrow at the edge); below: the whole position to scale on 5m. q = 1m candles; None = only the 5m part"""
     try:
-        import chart as C, matplotlib.pyplot as plt; y, u, E, d, m_ = e['sys'], e['u'], e['E'], e['d'], mk_of(e); q = x.all.tail(n).reset_index(drop=True); fig, ax = plt.subplots(figsize=(9.6, 5.6), dpi=105); fig.patch.set_facecolor(C.BG); C._style(ax)
-        ax.yaxis.set_major_formatter(C.matplotlib.ticker.FormatStrFormatter('%.4f' if m_ == 'EUR' else '%.0f')); C._candles(ax, *[q[z].values for z in 'ohlc']); m = len(q); T = E + u * S.RR[y] * d; St = E - u * d; lo, hi = min(q.l.min(), St), max(q.h.max(), St); R = hi - lo; tv = min(max(T, lo - .35 * R), hi + .35 * R)
-        lv = e.get('lv'); lv = lv if lv is not None and lo - .4 * R < lv < hi + .4 * R else None; v = [lo, hi, tv] + ([lv] if lv else []); p = (max(v) - min(v)) * .06; ax.set_ylim(min(v) - p, max(v) + p); ax.set_xlim(-1, m + 30); x0 = m - .5 if prep else max(0, int(np.searchsorted(q.t.values, np.datetime64(pd.Timestamp(e['t'])), side='right')) - .5)
-        al = .10 if prep else .20; ax.add_patch(C.Rectangle((x0, min(E, St)), m + 12 - x0, d, fc=C.STOPC, alpha=al, lw=0)); ax.add_patch(C.Rectangle((x0, min(E, tv)), m + 12 - x0, abs(tv - E), fc=C.TARGET, alpha=al * .8, lw=0)); lab = [(E, f"{'≈ ' if prep else ''}вхід {P(y, E, m_)}", C.TXT), (St, f'стоп {P(y, St, m_)}', C.STOPC), (tv, f"ціль {P(y, T, m_)}" + ('' if tv == T else ' ↑' if u > 0 else ' ↓'), C.TARGET)]
-        if lv: ax.hlines(lv, 0, m + 12, color=C.LEVEL, lw=1.6); ax.text(1, lv, f' {P(y, lv, m_)}', color=C.LEVEL, fontsize=9.5, va='bottom')
-        for a, c in ((E, C.TXT), (St, C.STOPC), (tv, C.TARGET)): ax.hlines(a, x0, m + 12, color=c, lw=1.2, ls='--' if prep else '-')
-        C._labels(ax, lab, m + 29.5); k = M.to_kyiv(q.t.values); tk = [i for i in range(m) if k[i].minute == 0 and k[i].hour % 2 == 0]; ax.set_xticks(tk); ax.set_xticklabels([f'{k[i]:%H:%M}' for i in tk])
-        fig.text(.02, .965, f"{title(e)}{' · готуйся' if prep else ''} · 5m, час Київ", color=C.TXT, fontsize=12.5, fontweight='bold', va='center'); fig.subplots_adjust(left=.02, right=.93, top=.925, bottom=.06); b = io.BytesIO(); fig.savefig(b, format='png', facecolor=C.BG); plt.close(fig); return b.getvalue()
+        import chart as C, matplotlib.pyplot as plt; y, u, E, d, m_ = e['sys'], e['u'], e['E'], e['d'], mk_of(e); T, St = E + u * S.RR[y] * d, E - u * d; lv = e.get('lv'); a_ = '≈ ' if prep else ''
+        def draw(ax, q, whole, step):
+            C._style(ax); ax.tick_params(labelsize=12); m = len(q); w = max(24, int(m * .27)); end = m + w; price = float(q.c.iloc[-1]); lo, hi = min(q.l.min(), E), max(q.h.max(), E); R = max(hi - lo, .12 * d)
+            v = [lo, hi, St, T] if whole else [lo, hi] + [z for z in (St, T, lv) if z is not None and lo - .8 * R <= z <= hi + .8 * R]; b, t = min(v), max(v); p = (t - b) * (.05 if whole else .09); b, t = b - p, t + p; ax.set_ylim(b, t); ax.set_xlim(-1, end)
+            ax.yaxis.set_major_formatter(C.matplotlib.ticker.FormatStrFormatter('%.4f' if m_ == 'EUR' else '%.1f' if m_ in ('XAU', 'ETH') and t - b < 12 else '%.0f')); C._candles(ax, *[q[z].values for z in 'ohlc'])
+            x0 = m + 1 if prep else min(m - 1, max(0, int(np.searchsorted(q.t.values, np.datetime64(pd.Timestamp(e['t'])), side='right')) - .5)); al = .16 if prep else .24
+            ax.add_patch(C.Rectangle((x0, min(E, St)), end - x0, d, fc=C.STOPC, alpha=al, lw=0)); ax.add_patch(C.Rectangle((x0, min(E, T)), end - x0, abs(T - E), fc=C.TARGET, alpha=al * .85, lw=0)); lab = []
+            for z, nm, c in ((E, 'вхід', C.TXT), (St, 'стоп', C.STOPC), (T, 'ціль', C.TARGET)):
+                ax.hlines(z, x0, end, color=c, lw=1.8, ls='--' if prep else '-'); lab.append((min(max(z, b), t), f'{a_}{nm} {P(y, z, m_)}' + (' ↑' if z > t else ' ↓' if z < b else ''), c))
+            ax.hlines(price, m - 1, end, color=C.TRIG, lw=1.1, ls=':'); lab.append((price, f'ціна {P(y, price, m_)}', C.TRIG))
+            if lv is not None and b < lv < t:
+                ax.hlines(lv, 0, end, color=C.LEVEL, lw=1.8, zorder=1)
+                if not whole: up = (q.l.head(m // 5).min() + q.h.head(m // 5).max()) / 2 < lv; ax.text(1, lv, f'рівень {P(y, lv, m_)}', color=C.LEVEL, fontsize=12, va='bottom' if up else 'top', zorder=8)
+            if whole: lab = lab[:3]
+            n0 = len(ax.texts); C._labels(ax, lab, end - .5)
+            for z in ax.texts[n0:]: z.set_fontsize(12)
+            k = M.to_kyiv(q.t.values); tk = [i for i in range(m) if (k[i].hour * 60 + k[i].minute) % step == 0]; ax.set_xticks(tk); ax.set_xticklabels([f'{k[i]:%H:%M}' for i in tk])
+        q5 = x.all.tail(110).reset_index(drop=True)
+        if q is None: fig, ax = plt.subplots(figsize=(9, 7.5), dpi=130); draw(ax, q5, True, 120); fig.subplots_adjust(left=.02, right=.9, top=.93, bottom=.05); y0 = .966
+        else: fig, (ax, a2) = plt.subplots(2, 1, figsize=(9, 12), dpi=120, gridspec_kw=dict(height_ratios=[1.75, 1], hspace=.13)); draw(ax, q, False, 30 if len(q) <= 200 else 60); draw(a2, q5, True, 120); a2.set_title('5m: уся позиція в масштабі', color=C.MUTED, fontsize=12, loc='left'); fig.subplots_adjust(left=.02, right=.9, top=.955, bottom=.03); y0 = .978
+        fig.patch.set_facecolor(C.BG); fig.text(.02, y0, f"{title(e)}{' · готуйся' if prep else ''} · {'1m' if q is not None else '5m'}, час Київ", color=C.TXT, fontsize=16, fontweight='bold', va='center'); b = io.BytesIO(); fig.savefig(b, format='png', facecolor=C.BG); plt.close(fig); return b.getvalue()
     except Exception as er: print('picture failed:', repr(er)[:200]); return None

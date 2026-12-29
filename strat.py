@@ -145,7 +145,7 @@ def ger(x, since):
         if len(w) <= 4 or not np.isfinite(A): continue
         L = l[w].min(); Lt = x.t[w[np.argmin(l[w])]]; q = ix[(ix > w[-1]) & (l[ix] < L)]; st = dict(L=L, Lt=Lt, A=A, sw=None, F4=F4[ix[-1]], day=dd, hit=False); today = st
         if not len(q): continue
-        sw = int(q[0]); st['sw'] = x.t[sw]; ext = l[sw]; kx = sw; done = set(); got = False
+        sw = int(q[0]); st['sw'] = x.t[sw]; ext = l[sw]; kx = sw; done = set(); got = False; Q = {}
         if x.mk[sw] > 1140: continue
         for y in range(sw, min(sw + 37, ix[-1] + 1)):
             if l[y] < ext: ext = l[y]; kx = y
@@ -154,13 +154,13 @@ def ger(x, since):
                 for z, key in ((z5, 'inv5'), (z15, 'inv15')):
                     if key in done or (key == 'inv15' and not e15[y]): continue
                     j = np.searchsorted(z.b.values, y, side='left') - 1
-                    if j >= 0 and z.b.values[j] > sw - 72 and c[y] > -z.bot.values[j]: hit.append(key)
+                    if j >= 0 and z.b.values[j] > sw - 72 and c[y] > -z.bot.values[j]: hit.append(key); Q[key] = f" від {pd.Timestamp(M.to_kyiv([x.t[z.b.values[j]] + MIN5])[0]):%H:%M}" + (' (утворився після зняття: сильніший вхід)' if z.b.values[j] >= sw else ' (утворився до зняття: слабший вхід)')
                 if 'disp' not in done and c[y] > fh[y - 1] > c[y - 1] and c[y] - o[y] > 1.5 * body[y]: hit.append('disp')
             for key in hit:
                 done.add(key); E = c[y] + SPREAD['GER']; S = ext - .02 * A; r = E - S
                 if got or not 600 <= x.mk[y] <= 780 or x.news[y] or not .04 * A <= r <= .6 * A or F4[y] <= 0: continue
                 got = True; st['hit'] = True
-                out.append(dict(sys='ger', typ=key, t=x.t[y], u=1, E=E, d=r, A=A, lv=L, lt=Lt, why='знято мінімум 09–10, ' + dict(inv5='5m закрилась вище імбалансу падіння', inv15='15m закрилась вище імбалансу падіння', disp='сильна свічка 5m вгору')[key]))
+                out.append(dict(sys='ger', typ=key, t=x.t[y], u=1, E=E, d=r, A=A, lv=L, lt=Lt, why='знято мінімум 09–10, ' + dict(inv5='5m закрилась вище імбалансу падіння', inv15='15m закрилась вище імбалансу падіння', disp='сильна свічка 5m вгору')[key] + Q.get(key, '')))
             if len(done) == 3 or got: break
         st['over'] = not got and len(ix) and x.t[ix[-1]] - x.t[sw] > np.timedelta64(185, 'm')
     return out, today
